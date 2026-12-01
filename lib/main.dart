@@ -92,6 +92,11 @@ class BuildingApp extends StatelessWidget {
           return MaterialApp(
             title: 'سامانه مدیریت ساختمان',
             debugShowCheckedModeBanner: false,
+            // راست‌چین سراسری برای تمام صفحات، مسیرها، پنجره‌ها و دیالوگ‌ها
+            builder: (context, child) => Directionality(
+              textDirection: TextDirection.rtl,
+              child: child ?? const SizedBox.shrink(),
+            ),
             theme: ThemeData(
               useMaterial3: true,
               colorScheme: ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.light).copyWith(
@@ -1122,7 +1127,7 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
   'is_ground_floor_pilot': b.isGroundFloorPilot,
   'unit_naming_pattern': b.unitNamingPattern,
   'continue_unit_numbers': b.continueUnitNumbers,
-  'tasks': [for (final task in b.tasks) {'title': task.title, 'dueAt': task.dueAt.toIso8601String(), 'createdAt': task.createdAt.toIso8601String(), 'seenByUsers': task.seenByUsers.toList()}],
+  'tasks': [for (final task in b.tasks) {'title': task.title, 'dueAt': task.dueAt.toIso8601String(), 'createdAt': task.createdAt.toIso8601String(), 'seenByUsers': task.seenByUsers.toList(), 'deletedByUsers': task.deletedByUsers.toList()}],
   'parking_number_by_unit': {for (final e in b.parkingNumberByUnit.entries) e.key: e.value},
   'occupants': {for (final e in b.occupants.entries) e.key: {
     'name': e.value.name, 'role': e.value.role, 'ownership': e.value.ownership,
@@ -1136,6 +1141,10 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
   'shared_power_debt': b.sharedPowerDebt,
   'manager_wage': b.managerWage,
   'monthly_charge_amount': b.monthlyChargeAmount,
+  'financial_debt_by_unit': b.financialDebtByUnitId,
+  'monthly_charge_schedule': [for (final entry in b.monthlyChargeSchedule) {'amount': entry.amount, 'effectiveMonth': entry.effectiveMonth}],
+  'monthly_charge_applied_months': b.monthlyChargeAppliedMonths.toList(),
+  'charge_notices': [for (final notice in b.chargeNotices) {'id': notice.id, 'title': notice.title, 'message': notice.message, 'type': notice.type, 'createdAt': notice.createdAt.toIso8601String(), 'topicId': notice.topicId, 'seenByUsers': notice.seenByUsers.toList(), 'deletedByUsers': notice.deletedByUsers.toList()}],
   'charter': b.charter,
   'polls': [
     for (final poll in b.polls)
@@ -1149,17 +1158,16 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
         'votesByUnitId': poll.votesByUnitId,
       },
   ],
-  'charge_setting_topic': b.chargeSettingTopic == null
-      ? null
-      : {
-          'title': b.chargeSettingTopic!.title,
-          'createdAt': b.chargeSettingTopic!.createdAt.toIso8601String(),
-          'proposals': [
-            for (final proposal in b.chargeSettingTopic!.proposals)
-              {'amount': proposal.amount, 'unitId': proposal.unitId, 'authorName': proposal.authorName},
-          ],
-          'votesByUnitId': b.chargeSettingTopic!.votesByUnitId,
-        },
+  'charge_setting_topic': b.chargeSettingTopic == null ? null : {
+    'title': b.chargeSettingTopic!.title,
+    'mode': b.chargeSettingTopic!.mode,
+    'amount': b.chargeSettingTopic!.amount,
+    'createdAt': b.chargeSettingTopic!.createdAt.toIso8601String(),
+    'deadline': b.chargeSettingTopic!.deadline.toIso8601String(),
+    'approved': b.chargeSettingTopic!.approved,
+    'rejected': b.chargeSettingTopic!.rejected,
+    'votesByUnitId': b.chargeSettingTopic!.votesByUnitId,
+  },
   'water_debt_by_unit_and_bill': {
     for (final entry in b.waterDebtByUnitAndBill.entries) entry.key: entry.value,
   },
@@ -1186,7 +1194,7 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
       final dueAt = DateTime.tryParse((taskData['dueAt'] ?? taskData['due_at'] ?? '').toString());
       final createdAt = DateTime.tryParse((taskData['createdAt'] ?? taskData['created_at'] ?? '').toString());
       if (title.isNotEmpty && dueAt != null) {
-        b.tasks.add(_ScheduledTask(title: title, dueAt: dueAt, createdAt: createdAt, seenByUsers: (taskData['seenByUsers'] is List ? (taskData['seenByUsers'] as List).map((e) => e.toString()).toSet() : <String>{})));
+        b.tasks.add(_ScheduledTask(title: title, dueAt: dueAt, createdAt: createdAt, seenByUsers: (taskData['seenByUsers'] is List ? (taskData['seenByUsers'] as List).map((e) => e.toString()).toSet() : <String>{}), deletedByUsers: (taskData['deletedByUsers'] is List ? (taskData['deletedByUsers'] as List).map((e) => e.toString()).toSet() : <String>{})));
       }
     }
   }
@@ -1256,6 +1264,7 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
   if (data.containsKey('shared_power_debt')) b.sharedPowerDebt = readInt('shared_power_debt');
   if (data.containsKey('manager_wage')) b.managerWage = readInt('manager_wage');
   if (data.containsKey('monthly_charge_amount')) b.monthlyChargeAmount = readInt('monthly_charge_amount');
+  if (data['financial_debt_by_unit'] is Map) { b.financialDebtByUnitId..clear()..addAll((data['financial_debt_by_unit'] as Map).map((k, v) => MapEntry(k.toString(), int.tryParse(v.toString()) ?? 0))); }
   if (data['charter'] != null) b.charter = data['charter'].toString();
 
   final rawPolls = data['polls'];
@@ -1286,33 +1295,62 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
     }
   }
 
+  b.monthlyChargeSchedule.clear();
+  final rawSchedule = data['monthly_charge_schedule'];
+  if (rawSchedule is List) {
+    for (final raw in rawSchedule) {
+      if (raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      final amount = int.tryParse((item['amount'] ?? '').toString());
+      final month = (item['effectiveMonth'] ?? '').toString();
+      if (amount != null && amount > 0 && RegExp(r'^\d{4}-\d{2}$').hasMatch(month)) {
+        b.monthlyChargeSchedule.add(_MonthlyChargeScheduleEntry(amount: amount, effectiveMonth: month));
+      }
+    }
+  }
+  b.monthlyChargeAppliedMonths
+    ..clear()
+    ..addAll((data['monthly_charge_applied_months'] is List ? (data['monthly_charge_applied_months'] as List).map((e) => e.toString()) : const <String>[]));
+  b.chargeNotices.clear();
+  final rawNotices = data['charge_notices'];
+  if (rawNotices is List) {
+    for (final raw in rawNotices) {
+      if (raw is! Map) continue;
+      final item = Map<String, dynamic>.from(raw);
+      final id = (item['id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      final notice = _ChargeNotice(id: id, title: (item['title'] ?? '').toString(), message: (item['message'] ?? '').toString(), type: (item['type'] ?? 'manual').toString(), createdAt: DateTime.tryParse((item['createdAt'] ?? '').toString()), topicId: item['topicId']?.toString());
+      if (item['seenByUsers'] is List) notice.seenByUsers.addAll((item['seenByUsers'] as List).map((e) => e.toString()));
+      if (item['deletedByUsers'] is List) notice.deletedByUsers.addAll((item['deletedByUsers'] as List).map((e) => e.toString()));
+      b.chargeNotices.add(notice);
+    }
+  }
+
   if (data.containsKey('charge_setting_topic')) b.chargeSettingTopic = null;
   final rawChargeTopic = data['charge_setting_topic'];
   if (rawChargeTopic is Map) {
-    final topicData = Map<String, dynamic>.from(rawChargeTopic);
-    final title = (topicData['title'] ?? '').toString().trim();
-    final createdAt = DateTime.tryParse((topicData['createdAt'] ?? '').toString());
-    if (title.isNotEmpty) {
-      final topic = _ChargeSettingTopic(title, createdAt: createdAt);
-      final rawProposals = topicData['proposals'];
-      if (rawProposals is List) {
-        for (final rawProposal in rawProposals) {
-          if (rawProposal is! Map) continue;
-          final proposal = Map<String, dynamic>.from(rawProposal);
-          final amount = int.tryParse((proposal['amount'] ?? '').toString());
-          if (amount == null || amount <= 0) continue;
-          topic.proposals.add(_ChargeProposal(
-            amount: amount,
-            unitId: (proposal['unitId'] ?? '').toString(),
-            authorName: (proposal['authorName'] ?? '').toString(),
-          ));
-        }
-      }
-      final rawVotes = topicData['votesByUnitId'];
+    final item = Map<String, dynamic>.from(rawChargeTopic);
+    final title = (item['title'] ?? '').toString().trim();
+    var amount = int.tryParse((item['amount'] ?? 0).toString()) ?? 0;
+    if (amount <= 0 && item['proposals'] is List) {
+      final oldProposals = (item['proposals'] as List).whereType<Map>().toList();
+      final managerProposal = oldProposals.cast<Map>().where((p) => (p['unitId'] ?? '').toString() == 'manager').toList();
+      final legacy = managerProposal.isNotEmpty ? managerProposal.first : (oldProposals.isNotEmpty ? oldProposals.first : null);
+      if (legacy != null) amount = int.tryParse((legacy['amount'] ?? 0).toString()) ?? 0;
+    }
+    if (title.isNotEmpty && amount > 0) {
+      final topic = _ChargeSettingTopic(title, mode: (item['mode'] ?? 'vote').toString(), amount: amount,
+        createdAt: DateTime.tryParse((item['createdAt'] ?? '').toString()),
+        deadline: DateTime.tryParse((item['deadline'] ?? '').toString()));
+      topic.approved = item['approved'] == true;
+      topic.rejected = item['rejected'] == true;
+      final rawVotes = item['votesByUnitId'];
       if (rawVotes is Map) {
         for (final vote in rawVotes.entries) {
-          final amount = int.tryParse(vote.value.toString());
-          if (amount != null) topic.votesByUnitId[vote.key.toString()] = amount;
+          final value = vote.value;
+          if (value is bool) topic.votesByUnitId[vote.key.toString()] = value;
+          else if (value.toString() == 'موافقم' || value.toString() == 'true') topic.votesByUnitId[vote.key.toString()] = true;
+          else if (value.toString() == 'مخالفم' || value.toString() == 'false') topic.votesByUnitId[vote.key.toString()] = false;
         }
       }
       b.chargeSettingTopic = topic;
@@ -1773,61 +1811,66 @@ class _ChargeProposal {
 }
 
 class _ChargeSettingTopic {
-  _ChargeSettingTopic(this.title, {DateTime? createdAt, int? initialAmount, String managerName = 'مدیر'})
+  _ChargeSettingTopic(this.title, {required this.mode, required this.amount, DateTime? createdAt, DateTime? deadline})
       : createdAt = createdAt ?? DateTime.now(),
-        deadline = (createdAt ?? DateTime.now()).add(const Duration(days: 7)) {
-    if (initialAmount != null && initialAmount > 0) proposals.add(_ChargeProposal(amount: initialAmount, unitId: 'manager', authorName: managerName));
-  }
+        deadline = deadline ?? (createdAt ?? DateTime.now()).add(const Duration(days: 7));
   final String title;
+  final String mode; // manual | vote
+  final int amount;
   final DateTime createdAt;
   final DateTime deadline;
-  bool get isActive => DateTime.now().isBefore(deadline);
-  /// پیشنهادهای ثبت‌شده با اطلاعات نویسنده (برای همه قابل نمایش).
-  final List<_ChargeProposal> proposals = [];
-  /// رأی هر واحد ناشناس است: unitId -> مبلغ انتخابی. UI فقط تعداد کل رأی‌ها را می‌بیند.
-  final Map<String, int> votesByUnitId = {};
-
-  /// Alias for [approvedAmount] so existing UI references like topic.finalizedAmount work.
+  bool approved = false;
+  bool rejected = false;
+  final Map<String, bool> votesByUnitId = {}; // unit -> agree; identity is never shown in UI
+  bool get isActive => !approved && !rejected && DateTime.now().isBefore(deadline);
+  int get agreeCount => votesByUnitId.values.where((v) => v).length;
+  int get disagreeCount => votesByUnitId.values.where((v) => !v).length;
+  int get totalVotes => votesByUnitId.length;
+  bool get passedByMajority => agreeCount >= 1; // threshold is calculated against building membership at vote time
+  int? get approvedAmount => approved ? amount : null;
   int? get finalizedAmount => approvedAmount;
-
-  int get proposalCount => proposals.length;
-  bool hasProposalFrom(String unitId) => proposals.any((p) => p.unitId == unitId);
-
-  /// محاسبهٔ خودکار مبلغ تصویب‌شده: میانهٔ همهٔ رأی‌ها؛ اگر رأیی نباشد، میانهٔ مبلغ پیشنهادها.
-  int? get approvedAmount {
-    final votes = votesByUnitId.values.toList()..sort();
-    final source = votes.isNotEmpty
-        ? votes
-        : proposals.map((p) => p.amount).toList()..sort();
-    if (source.isEmpty) return null;
-    final n = source.length;
-    return n.isOdd ? source[n ~/ 2] : ((source[n ~/ 2 - 1] + source[n ~/ 2]) / 2).round();
-  }
-
-  int votesFor(int amount) => votesByUnitId.values.where((v) => v == amount).length;
-
-  bool propose(int amount, String unitId, String authorName) {
-    if (!isActive) return false;
-    if (proposals.any((p) => p.amount == amount)) return false;
-    proposals.add(_ChargeProposal(amount: amount, unitId: unitId, authorName: authorName));
-    return true;
-  }
-
-  bool vote(String unitId, int amount) {
-    if (!isActive) return false;
-    if (votesByUnitId.containsKey(unitId)) return false;
-    if (!proposals.any((p) => p.amount == amount)) return false;
-    votesByUnitId[unitId] = amount;
+  bool vote(String unitId, bool agree) {
+    if (!isActive || unitId.isEmpty || votesByUnitId.containsKey(unitId)) return false;
+    votesByUnitId[unitId] = agree;
     return true;
   }
 }
+
+class _MonthlyChargeScheduleEntry {
+  _MonthlyChargeScheduleEntry({required this.amount, required this.effectiveMonth});
+  final int amount;
+  final String effectiveMonth; // YYYY-MM
+}
+
+class _ChargeNotice {
+  _ChargeNotice({
+    required this.id,
+    required this.title,
+    required this.message,
+    required this.type,
+    DateTime? createdAt,
+    this.topicId,
+  }) : createdAt = createdAt ?? DateTime.now();
+  final String id;
+  final String title;
+  final String message;
+  final String type; // manual | vote
+  final DateTime createdAt;
+  final String? topicId;
+  final Set<String> seenByUsers = <String>{};
+  final Set<String> deletedByUsers = <String>{};
+}
+
 class _ScheduledTask {
-  _ScheduledTask({required this.title, required this.dueAt, DateTime? createdAt, Set<String>? seenByUsers})
-      : createdAt = createdAt ?? DateTime.now(), seenByUsers = seenByUsers ?? <String>{};
+  _ScheduledTask({required this.title, required this.dueAt, DateTime? createdAt, Set<String>? seenByUsers, Set<String>? deletedByUsers})
+      : createdAt = createdAt ?? DateTime.now(),
+        seenByUsers = seenByUsers ?? <String>{},
+        deletedByUsers = deletedByUsers ?? <String>{};
   final String title;
   final DateTime dueAt;
   final DateTime createdAt;
   final Set<String> seenByUsers;
+  final Set<String> deletedByUsers;
   bool get isDue => !DateTime.now().isBefore(dueAt);
   bool get isInAnnouncementWindow {
     final now = DateTime.now();
@@ -1854,6 +1897,9 @@ class _Building {
   int sharedPowerDebt = 0;
   int managerWage = 0;
   int monthlyChargeAmount = 0;
+  final List<_MonthlyChargeScheduleEntry> monthlyChargeSchedule = <_MonthlyChargeScheduleEntry>[];
+  final Set<String> monthlyChargeAppliedMonths = <String>{};
+  final List<_ChargeNotice> chargeNotices = <_ChargeNotice>[];
   String charter = '';
   bool isGroundFloorPilot = false;
   String unitNamingPattern = 'standard';
@@ -1880,6 +1926,55 @@ class _Building {
   int totalWaterDebtFor(String unitId) => waterDebtByUnitAndBill[unitId]?.values.fold<int>(0, (a, b) => a + b) ?? 0;
   int get totalUnitCount => floors.values.fold<int>(0, (sum, count) => sum + count);
   int financialDebtFor(String unitId) => financialDebtByUnitId[unitId] ?? 0;
+  String _monthKey(DateTime date) => '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}';
+
+  void scheduleMonthlyCharge(int amount, {bool immediate = false}) {
+    if (amount <= 0) return;
+    final now = DateTime.now();
+    final effective = immediate || monthlyChargeSchedule.isEmpty
+        ? DateTime(now.year, now.month)
+        : DateTime(now.year, now.month + 1);
+    final key = _monthKey(effective);
+    monthlyChargeSchedule.removeWhere((entry) => entry.effectiveMonth == key);
+    monthlyChargeSchedule.add(_MonthlyChargeScheduleEntry(amount: amount, effectiveMonth: key));
+    monthlyChargeSchedule.sort((a, b) => a.effectiveMonth.compareTo(b.effectiveMonth));
+    monthlyChargeAmount = amount;
+  }
+
+  bool applyDueMonthlyCharges() {
+    if (monthlyChargeSchedule.isEmpty) return false;
+    final now = DateTime.now();
+    final current = DateTime(now.year, now.month);
+    var changed = false;
+    for (var i = 0; i < monthlyChargeSchedule.length; i++) {
+      final entry = monthlyChargeSchedule[i];
+      final parts = entry.effectiveMonth.split('-');
+      final start = DateTime(int.parse(parts[0]), int.parse(parts[1]));
+      final next = i + 1 < monthlyChargeSchedule.length
+          ? monthlyChargeSchedule[i + 1].effectiveMonth.split('-')
+          : null;
+      var month = start;
+      while (!month.isAfter(current)) {
+        final monthKey = _monthKey(month);
+        if (next != null) {
+          final nextDate = DateTime(int.parse(next[0]), int.parse(next[1]));
+          if (!month.isBefore(nextDate)) break;
+        }
+        if (monthlyChargeAppliedMonths.add(monthKey)) {
+          for (final floorEntry in floorUnits.entries) {
+            for (final unit in floorEntry.value) {
+              final id = unitId(floorEntry.key, unit);
+              financialDebtByUnitId[id] = (financialDebtByUnitId[id] ?? 0) + entry.amount;
+            }
+          }
+          changed = true;
+        }
+        month = DateTime(month.year, month.month + 1);
+      }
+    }
+    return changed;
+  }
+
   void settlePolls() {
     for (final poll in polls) {
       if (!poll.isActive && !poll.financialDistributionApplied) {
@@ -2036,6 +2131,7 @@ class _DashboardPageState extends State<DashboardPage> {
   List<String> _serviceSpecialties = <String>[];
   List<Map<String, dynamic>> _supportReplyNotifications = <Map<String, dynamic>>[];
   Set<String> _seenSupportReplyIds = <String>{};
+  Set<String> _deletedSupportReplyIds = <String>{};
   Timer? _supportReplyPollTimer;
 
   String get _currentRole => _roleOverride ?? widget.role;
@@ -2055,7 +2151,7 @@ class _DashboardPageState extends State<DashboardPage> {
     _refreshSupportReplyNotifications();
     _supportReplyPollTimer = Timer.periodic(
       const Duration(seconds: 60),
-      (_) => _refreshSupportReplyNotifications(),
+      (_) { _refreshSupportReplyNotifications(); if (!_isManager) unawaited(_restoreResidentMembership()); final b = _joinedBuilding; if (b != null && b.applyDueMonthlyCharges()) unawaited(_persistBuilding(b)); },
     );
     if (_isManager && pb.authStore.isValid) {
       _loadManagerBuildings();
@@ -2071,6 +2167,7 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   String get _supportNotificationSeenKey => 'seen_support_reply_notifications_${pb.authStore.record?.id ?? 'guest'}';
+  String get _supportNotificationDeletedKey => 'deleted_support_reply_notifications_${pb.authStore.record?.id ?? 'guest'}';
 
   Future<void> _refreshSupportReplyNotifications() async {
     if (!pb.authStore.isValid) return;
@@ -2079,6 +2176,7 @@ class _DashboardPageState extends State<DashboardPage> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final seen = prefs.getStringList(_supportNotificationSeenKey) ?? <String>[];
+      final deleted = prefs.getStringList(_supportNotificationDeletedKey) ?? <String>[];
       final remote = await pb.collection('tickets').getList(
         page: 1,
         perPage: 100,
@@ -2099,11 +2197,38 @@ class _DashboardPageState extends State<DashboardPage> {
       if (!mounted) return;
       setState(() {
         _seenSupportReplyIds = seen.toSet();
-        _supportReplyNotifications = answered.where((item) => !_seenSupportReplyIds.contains(item['id'])).toList();
+        _deletedSupportReplyIds = deleted.toSet();
+        _supportReplyNotifications = answered.where((item) => !_deletedSupportReplyIds.contains(item['id'])).map((item) => <String, dynamic>{...item, 'isRead': _seenSupportReplyIds.contains(item['id'])}).toList();
       });
     } catch (_) {
       // اگر مجموعه تیکت‌ها در دسترس نباشد، سایر اعلان‌ها همچنان کار می‌کنند.
     }
+  }
+
+  Future<void> _openChargeNotice(_Building building, _ChargeNotice notice) async {
+    final userId = pb.authStore.record?.id ?? '';
+    if (userId.isNotEmpty) notice.seenByUsers.add(userId);
+    await _persistBuilding(building);
+    if (mounted) setState(() {});
+    if ((notice.type == 'vote' || notice.type == 'wage_vote') && building.chargeSettingTopic != null) {
+      String? unitId;
+      if (identical(building, _joinedBuilding) && _myFloor != null && _myUnit != null) {
+        unitId = building.unitId(_myFloor!, _myUnit!);
+      }
+      await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => _ChargeTopicPage(building: building, isManager: _isManager, unitId: unitId, unitOwnerName: unitId == null ? null : building.occupants[unitId]?.name)));
+      if (mounted) setState(() {});
+    } else {
+      await showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(title: Text(notice.title), content: Text(notice.message), actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('متوجه شدم'))]));
+    }
+  }
+
+  Future<void> _deleteSupportReplyNotification(Map<String, dynamic> notification) async {
+    final id = (notification['id'] ?? '').toString();
+    if (id.isEmpty) return;
+    _deletedSupportReplyIds.add(id);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_supportNotificationDeletedKey, _deletedSupportReplyIds.toList());
+    if (mounted) setState(() => _supportReplyNotifications.removeWhere((item) => item['id'] == id));
   }
 
   Future<void> _openSupportReplyNotification(Map<String, dynamic> notification) async {
@@ -2114,7 +2239,11 @@ class _DashboardPageState extends State<DashboardPage> {
       await prefs.setStringList(_supportNotificationSeenKey, _seenSupportReplyIds.toList());
     }
     if (mounted) {
-      setState(() => _supportReplyNotifications.removeWhere((item) => item['id'] == id));
+      setState(() {
+        for (final item in _supportReplyNotifications) {
+          if (item['id'] == id) item['isRead'] = true;
+        }
+      });
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
@@ -2300,6 +2429,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
     final key = building.unitId(floor, unit);
     if (!building.occupants.containsKey(key)) building.assign(floor, unit, member);
+    if (building.applyDueMonthlyCharges()) unawaited(_persistBuilding(building));
     if (mounted) setState(() { _joinedBuilding = building; _myFloor = floor; _myUnit = unit; });
     unawaited(_cacheResidentMembership(userId, building, floor, unit));
   }
@@ -2376,6 +2506,7 @@ final ownership = type == 'owner'
         }
         final cache = await _restoreCachedBuilding(_buildingCacheKey(building));
         if (building.floors.isEmpty && cache != null) _applyBuildingStructure(building, _buildingStructure(cache));
+        building.applyDueMonthlyCharges();
         await _persistBuilding(building);
         loaded.add(building);
       }
@@ -2620,8 +2751,8 @@ final ownership = type == 'owner'
     final isServiceRole = _currentRole == 'خدماتی';
     final currentUserId = pb.authStore.record?.id ?? '';
     final hasUnreadDueTasks = (_joinedBuilding?.tasks.any((task) =>
-        task.isInAnnouncementWindow && !task.seenByUsers.contains(currentUserId)) ?? false) ||
-        _supportReplyNotifications.isNotEmpty;
+        task.isInAnnouncementWindow && !task.deletedByUsers.contains(currentUserId) && !task.seenByUsers.contains(currentUserId)) ?? false) ||
+        _supportReplyNotifications.any((n) => n['isRead'] != true) || (_joinedBuilding?.chargeNotices.any((n) => !n.deletedByUsers.contains(currentUserId) && !n.seenByUsers.contains(currentUserId)) ?? false);
     Widget noticesIcon(IconData icon) => Stack(clipBehavior: Clip.none, children: [
       Icon(icon, color: selectedTab == 1 ? colors.primary : const Color(0xFF8A9692)),
       if (hasUnreadDueTasks) Positioned(top: -2, right: -3, child: Container(
@@ -2634,7 +2765,7 @@ final ownership = type == 'owner'
     final body = isServiceRole
         ? switch (selectedTab) {
             0 => _ServiceHome(name: widget.name, specialties: _serviceSpecialties, showRequestsOnly: true),
-            1 => _FeatureHub(index: 2, isManager: false, building: _joinedBuilding, userId: currentUserId, onTaskSeen: _markScheduledTaskSeen, onRefreshRequested: () async { await _restoreResidentMembership(); await _refreshSupportReplyNotifications(); }, supportReplyNotifications: _supportReplyNotifications, onSupportNotificationOpened: _openSupportReplyNotification),
+            1 => _FeatureHub(index: 2, isManager: false, building: _joinedBuilding, userId: currentUserId, onTaskSeen: _markScheduledTaskSeen, onRefreshRequested: () async { await _restoreResidentMembership(); await _refreshSupportReplyNotifications(); }, supportReplyNotifications: _supportReplyNotifications, onSupportNotificationOpened: _openSupportReplyNotification, onSupportNotificationDeleted: _deleteSupportReplyNotification, onChargeNoticeOpened: _openChargeNotice),
             2 => _ServiceHome(name: widget.name, specialties: _serviceSpecialties),
             3 => _FeatureHub(index: 3, isManager: false, building: _joinedBuilding),
             4 => _SettingsPage(
@@ -2650,7 +2781,7 @@ final ownership = type == 'owner'
           }
         : switch (selectedTab) {
             0 => _FeatureHub(index: 1, isManager: _isManager, building: _joinedBuilding),
-            1 => _FeatureHub(index: 2, isManager: _isManager, building: _joinedBuilding, userId: currentUserId, onTaskSeen: _markScheduledTaskSeen, onRefreshRequested: () async { if (_isManager) { await _loadManagerBuildings(); } else { await _restoreResidentMembership(); } await _refreshSupportReplyNotifications(); }, supportReplyNotifications: _supportReplyNotifications, onSupportNotificationOpened: _openSupportReplyNotification),
+            1 => _FeatureHub(index: 2, isManager: _isManager, building: _joinedBuilding, userId: currentUserId, onTaskSeen: _markScheduledTaskSeen, onRefreshRequested: () async { if (_isManager) { await _loadManagerBuildings(); } else { await _restoreResidentMembership(); } await _refreshSupportReplyNotifications(); }, supportReplyNotifications: _supportReplyNotifications, onSupportNotificationOpened: _openSupportReplyNotification, onSupportNotificationDeleted: _deleteSupportReplyNotification, onChargeNoticeOpened: _openChargeNotice),
             2 => _isManager ? _ManagerHome(building: _joinedBuilding, managerName: widget.name, showMyBuildings: widget.showMyBuildings, onBuildingChanged: (building) => setState(() { _joinedBuilding = building; })) : _ResidentHome(
               building: _joinedBuilding, name: widget.name, myFloor: _myFloor, myUnit: _myUnit,
               ownership: widget.ownership,
@@ -3695,7 +3826,7 @@ final member = _Member(
     }
     await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
       title: Text('اطلاعات واحد ${unit.toString().toPersianDigits()}'),
-      content: _MemberInfoContent(building: building, member: member, unitId: building.unitId(floor, unit)),
+      content: SingleChildScrollView(child: _MemberInfoContent(building: building, member: member, unitId: building.unitId(floor, unit))),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('بستن'))],
     ));
   }
@@ -4224,125 +4355,98 @@ class _ChargeTopicPage extends StatefulWidget {
 }
 
 class _ChargeTopicPageState extends State<_ChargeTopicPage> {
-  final _amountController = TextEditingController();
-  String? _error;
   _ChargeSettingTopic get topic => widget.building.chargeSettingTopic!;
-  @override void dispose() { _amountController.dispose(); super.dispose(); }
+  int get _memberCount => widget.building.occupants.length;
+  int get _requiredYes => (_memberCount ~/ 2) + 1;
+  bool get _hasVoted => widget.unitId != null && topic.votesByUnitId.containsKey(widget.unitId);
 
-  void _propose() {
-    if (!topic.isActive) {
-      setState(() => _error = 'مهلت یک‌هفته‌ای رأی‌گیری به پایان رسیده است.');
-      return;
+  Future<void> _vote(bool agree) async {
+    final unitId = widget.unitId;
+    if (unitId == null || !topic.vote(unitId, agree)) return;
+    if (topic.agreeCount >= _requiredYes) {
+      topic.approved = true;
+      if (topic.mode == 'wage_vote') {
+        widget.building.managerWage = topic.amount;
+        widget.building.chargeNotices.add(_ChargeNotice(
+          id: 'wage-approved-${topic.createdAt.microsecondsSinceEpoch}',
+          title: 'دستمزد مدیر تصویب شد',
+          message: 'مبلغ ${formatTomanAmount(topic.amount)} با رأی اعضا به‌عنوان دستمزد مدیر ساختمان ${widget.building.name} ثبت شد.',
+          type: 'manual',
+        ));
+      } else {
+        widget.building.scheduleMonthlyCharge(topic.amount, immediate: widget.building.monthlyChargeSchedule.isEmpty);
+        widget.building.applyDueMonthlyCharges();
+        widget.building.chargeNotices.add(_ChargeNotice(id: 'charge-approved-${topic.createdAt.microsecondsSinceEpoch}', title: 'شارژ ماهانه تصویب شد', message: 'مبلغ ${formatTomanAmount(topic.amount)} به‌عنوان شارژ ماهانه ساختمان ${widget.building.name} تصویب شد.', type: 'manual'));
+      }
+    } else if (topic.disagreeCount > _memberCount - _requiredYes) {
+      topic.rejected = true;
     }
-    final amount = parseTomanAmount(_amountController.text);
-    final unitId = widget.unitId ?? '';
-    if (unitId.isEmpty) return;
-    if (amount == null || amount < 100000 || amount > 10000000 || amount % 100000 != 0) {
-      setState(() => _error = 'مبلغ باید بین ۱۰۰ هزار تا ۱۰ میلیون تومان و مضربی از ۱۰۰ هزار باشد.'); return;
-    }
-    if (!topic.propose(amount, unitId, widget.unitOwnerName ?? 'واحد $unitId')) {
-      setState(() => _error = 'این مبلغ قبلاً پیشنهاد شده است.'); return;
-    }
-    setState(() { _amountController.clear(); _error = null; });
-    unawaited(_persistBuilding(widget.building));
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('پیشنهاد شما برای همه نمایش داده شد.')));
+    await _persistBuilding(widget.building);
+    if (mounted) setState(() {});
   }
 
   @override Widget build(BuildContext context) {
-    final approved = topic.approvedAmount;
-    final myVote = widget.unitId == null ? null : topic.votesByUnitId[widget.unitId!];
+    final colors = Theme.of(context).colorScheme;
+    final topic = this.topic;
+    final unitId = widget.unitId;
+    final myVote = unitId == null ? null : topic.votesByUnitId[unitId];
     return Scaffold(
       appBar: AppBar(title: Text(topic.title), centerTitle: true),
       body: ListView(padding: const EdgeInsets.all(16), children: [
         Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          Row(children: [Icon(Icons.how_to_vote_outlined, color: Theme.of(context).colorScheme.primary), const SizedBox(width: 8), const Expanded(child: Text('موضوع تعیین شارژ', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)))]),
+          Row(children: [Icon(Icons.how_to_vote_rounded, color: colors.primary), const SizedBox(width: 8), Expanded(child: Text(topic.mode == 'wage_vote' ? 'رأی‌گیری تعیین دستمزد مدیر' : 'رأی‌گیری تعیین شارژ ساختمان', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)))]),
+          const SizedBox(height: 12),
+          Text(topic.mode == 'wage_vote' ? 'مبلغ پیشنهادی دستمزد مدیر' : 'مبلغ پیشنهادی مدیر', style: TextStyle(color: colors.onSurfaceVariant)),
+          const SizedBox(height: 4),
+          Text(formatTomanAmount(topic.amount), style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: colors.primary)),
           const SizedBox(height: 8),
-          Text('پیشنهادهای همه به‌صورت عمومی نمایش داده می‌شود، اما رأی هر واحد محرمانه می‌ماند. مبلغ تصویب‌شده به‌صورت خودکار و منصفانه با میانهٔ رأی‌ها محاسبه می‌شود.', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, height: 1.7)),
-          if (approved != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text('شارژ ماهانهٔ تصویب‌شده (میانه): ${formatTomanAmount(approved)}', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Theme.of(context).colorScheme.primary)))
-          else const Padding(padding: EdgeInsets.only(top: 12), child: Text('هنوز رأی یا پیشنهادی ثبت نشده است.')),
+          Text('برای تصویب این مبلغ، حداقل $_requiredYes نفر از $_memberCount عضو باید رأی مثبت بدهند. هویت رأی‌دهندگان برای دیگران نمایش داده نمی‌شود.', style: TextStyle(height: 1.7, color: colors.onSurfaceVariant)),
         ]))),
         const SizedBox(height: 12),
         Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          Text('زمان ایجاد: ${_formatPersianDateTime(topic.createdAt)}'),
-          const SizedBox(height: 4),
-          Text('مهلت پاسخگویی (۱ هفته از زمان ایجاد): ${_formatPersianDateTime(topic.deadline)}'),
-          const SizedBox(height: 4),
-          Text('وضعیت: ${topic.isActive ? 'رأی‌گیری فعال است' : 'مهلت رأی‌گیری پایان یافته است'}', style: TextStyle(fontWeight: FontWeight.bold, color: topic.isActive ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.error)),
-          if (!topic.isActive) ...[
-            const SizedBox(height: 8),
-            const Text('مهلت یک‌هفته‌ای رأی‌گیری به پایان رسیده است.', style: TextStyle(color: Colors.red, fontWeight: FontWeight.w600)),
-          ],
+          Text('وضعیت: ${topic.approved ? 'تصویب شده' : topic.rejected ? 'رد شده' : topic.isActive ? 'در انتظار رأی اعضا' : 'مهلت رأی‌گیری پایان یافته'}', style: TextStyle(fontWeight: FontWeight.bold, color: topic.approved ? colors.primary : topic.rejected ? colors.error : colors.onSurface)),
+          const SizedBox(height: 10),
+          Text('رأی مثبت: ${topic.agreeCount.toPersianDigits()}'),
+          Text('رأی منفی: ${topic.disagreeCount.toPersianDigits()}'),
+          Text('حد نصاب تصویب: $_requiredYes رأی مثبت'),
+          Text('مهلت رأی‌گیری تا: ${_formatPersianDateTime(topic.deadline)}'),
+          if (!topic.approved && !topic.rejected && !topic.isActive) const Padding(padding: EdgeInsets.only(top: 8), child: Text('مهلت رأی‌گیری تمام شده و حد نصاب تصویب به دست نیامده است.', style: TextStyle(color: Colors.red))),
         ]))),
-        const SizedBox(height: 12),
-        if (widget.unitId != null && !topic.votesByUnitId.containsKey(widget.unitId!))
+        if (!widget.isManager && unitId != null && topic.isActive && !_hasVoted) ...[
+          const SizedBox(height: 12),
           Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            const Text('پیشنهاد مبلغ جدید', style: TextStyle(fontWeight: FontWeight.bold)), const SizedBox(height: 10),
-            TextField(controller: _amountController, enabled: topic.isActive, keyboardType: TextInputType.number, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'مبلغ به تومان', hintText: 'مثلاً ۲٬۵۰۰٬۰۰۰', suffixText: 'تومان', border: OutlineInputBorder())),
-            if (_error != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error, fontSize: 12))),
-            const SizedBox(height: 10), FilledButton.icon(onPressed: topic.isActive ? _propose : null, icon: const Icon(Icons.add), label: const Text('ثبت پیشنهاد')),
-          ]))),
-        const SizedBox(height: 12),
-        Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          const Text('پیشنهادهای ثبت‌شده (عمومی)', style: TextStyle(fontWeight: FontWeight.bold)), const SizedBox(height: 4),
-          Text('${topic.proposalCount.toPersianDigits()} پیشنهاد و ${topic.votesByUnitId.length.toPersianDigits()} رأی ثبت‌شده', style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          if (topic.proposals.isEmpty) const Padding(padding: EdgeInsets.only(top: 8), child: Text('هنوز مبلغی پیشنهاد نشده است.')),
-          for (final p in topic.proposals) _proposalRow(p),
-          if (widget.unitId != null && myVote == null && topic.proposals.isNotEmpty) ...[
+            const Text('رأی شما', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            const SizedBox(height: 12),
+            FilledButton.icon(onPressed: () => _vote(true), icon: const Icon(Icons.thumb_up_alt_outlined), label: const Text('موافقم')),
             const SizedBox(height: 8),
-            const Text('برای ثبت رأی، یکی از پیشنهادهای بالا را انتخاب کنید (رأی شما ناشناس است).', style: TextStyle(fontSize: 12)),
-          ],
-          if (myVote != null) Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text('رأی این واحد ثبت شده است؛ رأی‌ها ناشناس نمایش داده می‌شوند.', style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          ),
-        ]))),
+            OutlinedButton.icon(onPressed: () => _vote(false), icon: const Icon(Icons.thumb_down_alt_outlined), label: const Text('مخالفم')),
+          ]))),
+        ] else if (_hasVoted) ...[
+          const SizedBox(height: 12),
+          const Card(child: Padding(padding: EdgeInsets.all(16), child: Text('رأی شما ثبت شده است. امکان تغییر رأی وجود ندارد؛ نتیجه به‌صورت ناشناس نمایش داده می‌شود.'))),
+        ],
       ]),
     );
   }
-
-  Widget _proposalRow(_ChargeProposal p) {
-    final votes = topic.votesFor(p.amount);
-    final isApproved = topic.approvedAmount == p.amount;
-    final myVote = widget.unitId == null ? null : topic.votesByUnitId[widget.unitId!];
-    final canVote = topic.isActive && !widget.isManager && widget.unitId != null && myVote == null;
-    return RadioListTile<int>(
-      contentPadding: EdgeInsets.zero,
-      value: p.amount,
-      groupValue: myVote,
-      onChanged: canVote ? (v) {
-        final ok = topic.vote(widget.unitId!, p.amount);
-        setState(() {});
-        if (ok) {
-          unawaited(_persistBuilding(widget.building));
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('رأی ناشناس شما ثبت شد.')));
-        }
-      } : null,
-      title: Text('${formatTomanAmount(p.amount)} — ${p.authorName}', style: const TextStyle(fontWeight: FontWeight.w600)),
-      subtitle: Text('${votes.toPersianDigits()} رأی ناشناس${isApproved ? ' • مبلغ تصویب‌شده (میانه)' : ''}'),
-      secondary: Icon(isApproved ? Icons.emoji_events_outlined : Icons.payments_outlined, color: isApproved ? Theme.of(context).colorScheme.primary : null),
-    );
-  }
 }
 
-class _ResidentChargeCard extends StatefulWidget {
+class _ResidentChargeCard extends StatelessWidget {
   const _ResidentChargeCard({required this.building, required this.unitId, required this.onChanged});
   final _Building building; final String unitId; final VoidCallback onChanged;
-  @override State<_ResidentChargeCard> createState() => _ResidentChargeCardState();
-}
-class _ResidentChargeCardState extends State<_ResidentChargeCard> {
-  Future<void> _open() async { await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => _ChargeTopicPage(building: widget.building, isManager: false, unitId: widget.unitId, unitOwnerName: widget.building.occupants[widget.unitId]?.name))); if (mounted) { setState(() {}); widget.onChanged(); } }
   @override Widget build(BuildContext context) {
-    final topic = widget.building.chargeSettingTopic;
+    final topic = building.chargeSettingTopic;
     if (topic == null) return const SizedBox.shrink();
     return Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [Icon(Icons.payments_outlined, color: Theme.of(context).colorScheme.primary), const SizedBox(width: 8), Expanded(child: Text(topic.title, style: TextStyle(fontWeight: FontWeight.bold)))]),
-      const SizedBox(height: 8), Text(topic.finalizedAmount == null ? 'موضوع فعال است؛ پیشنهاد دهید و رأی بدهید.' : 'شارژ ماهانهٔ واحد شما: ${formatTomanAmount(topic.finalizedAmount!)}'),
+      Text(topic.mode == 'wage_vote' ? 'تعیین دستمزد مدیر' : 'تعیین شارژ ساختمان',
+        style: const TextStyle(fontWeight: FontWeight.bold)),
+      const SizedBox(height: 6),
+      Text('${topic.mode == 'wage_vote' ? 'دستمزد پیشنهادی' : 'مبلغ پیشنهادی'}: ${formatTomanAmount(topic.amount)}'),
+      Text(topic.approved
+          ? (topic.mode == 'wage_vote' ? 'دستمزد مدیر تصویب شده است.' : 'شارژ ماهانه تصویب شده است.')
+          : topic.rejected ? 'این پیشنهاد رد شده است.'
+          : 'وضعیت: ${topic.isActive ? 'در انتظار رأی' : 'پایان مهلت رأی‌گیری'}'),
       const SizedBox(height: 8),
-      Text('زمان ایجاد: ${_formatPersianDateTime(topic.createdAt)}', style: const TextStyle(fontSize: 12)),
-      Text('مهلت پاسخگویی (۱ هفته از زمان ایجاد): ${_formatPersianDateTime(topic.deadline)}', style: const TextStyle(fontSize: 12)),
-      Text('وضعیت: ${topic.isActive ? 'رأی‌گیری فعال است' : 'مهلت رأی‌گیری پایان یافته است'}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: topic.isActive ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.error)),
-      if (!topic.isActive) const Padding(padding: EdgeInsets.only(top: 6), child: Text('مهلت یک‌هفته‌ای رأی‌گیری به پایان رسیده است.', style: TextStyle(fontSize: 12, color: Colors.red, fontWeight: FontWeight.w600))),
-      const SizedBox(height: 10), OutlinedButton.icon(onPressed: _open, icon: const Icon(Icons.open_in_new), label: const Text('مشاهده و مشارکت')),
+      OutlinedButton.icon(onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => _ChargeTopicPage(building: building, isManager: false, unitId: unitId, unitOwnerName: building.occupants[unitId]?.name))), icon: const Icon(Icons.how_to_vote_outlined), label: Text(topic.mode == 'wage_vote' ? 'مشاهده و ثبت رأی دستمزد' : 'مشاهده و ثبت رأی')),
     ])));
   }
 }
@@ -4518,46 +4622,114 @@ class _MemberInfoContentState extends State<_MemberInfoContent> {
       final fullName = [firstName, lastName].where((p) => p.isNotEmpty).join(' ');
       if (fullName.isNotEmpty) displayName = fullName;
     }
-    Widget row(String label, String value) => Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        SizedBox(width: 112, child: Text('$label:', style: const TextStyle(fontWeight: FontWeight.w600))),
-        Expanded(child: Text(value)),
+
+    final colors = Theme.of(context).colorScheme;
+    Widget infoRow(IconData icon, String label, String value, {Widget? trailing}) =>
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 9),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+            Container(
+              width: 34, height: 34,
+              decoration: BoxDecoration(color: colors.primaryContainer.withOpacity(.65), borderRadius: BorderRadius.circular(11)),
+              child: Icon(icon, size: 18, color: colors.primary),
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(label, style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant, fontWeight: FontWeight.w500)),
+              const SizedBox(height: 3),
+              Text(value.isEmpty ? 'ثبت نشده' : value, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700), maxLines: 2, overflow: TextOverflow.ellipsis),
+            ])),
+            if (trailing != null) trailing,
+          ]),
+        );
+    Widget section(String title, IconData icon, List<Widget> children) => Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(13, 11, 13, 5),
+      decoration: BoxDecoration(color: colors.surfaceContainerLow, borderRadius: BorderRadius.circular(17), border: Border.all(color: colors.outlineVariant.withOpacity(.55))),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [Icon(icon, size: 18, color: colors.primary), const SizedBox(width: 7), Text(title, style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: colors.onSurface))]),
+        const SizedBox(height: 3),
+        ...children,
       ]),
     );
-    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      row('نام ', displayName),
-      row('شماره تماس', member.phone.isEmpty ? 'ثبت نشده' : member.phone),
-      row('بدهی شارژ', charge == null ? 'شارژ مصوب نشده' : formatTomanAmount(charge)),
-      if (unitId != null && building.financialDebtFor(unitId) > 0)
-        row('سهم بدهی مالی', formatTomanAmount(building.financialDebtFor(unitId))),
+
+    final personal = <Widget>[
+      infoRow(Icons.person_outline_rounded, 'نام و نام خانوادگی', displayName),
+      Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+      infoRow(Icons.phone_iphone_rounded, 'شماره تماس', member.phone),
+      Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+      infoRow(Icons.home_work_outlined, 'نوع مالکیت', member.ownership),
+      Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+      infoRow(Icons.event_outlined, 'زمان سکونت', _formatPersianDateTime(member.movedInAt)),
+    ];
+    final financial = <Widget>[
+      infoRow(Icons.payments_outlined, 'بدهی شارژ', charge == null ? 'شارژ مصوب نشده' : formatTomanAmount(charge)),
+      if (unitId != null && building.financialDebtFor(unitId) > 0) ...[
+        Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+        infoRow(Icons.account_balance_wallet_outlined, 'سهم بدهی مالی', formatTomanAmount(building.financialDebtFor(unitId))),
+      ],
       if (unitId != null) ...[
-        row('مجموع بدهی آب', formatTomanAmount(building.totalWaterDebtFor(unitId))),
-        for (final bill in (building.waterDebtByUnitAndBill[unitId] ?? const <String, int>{}).entries)
-          row('قبض ${bill.key}', formatTomanAmount(bill.value)),
-      ] else if (member.waterDebt > 0)
-        row('بدهی آب', formatTomanAmount(member.waterDebt)),
-      row('نوع مالکیت', member.ownership),
-      row('زمان سکونت', _formatPersianDateTime(member.movedInAt)),
-      if (unitId != null)
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-            Expanded(child: InkWell(
-              onTap: _showParkingMap,
-              borderRadius: BorderRadius.circular(5),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: Row(children: [
-                  SizedBox(width: 112, child: Text('پارکینگ واحد:', style: const TextStyle(fontWeight: FontWeight.w600))),
-                  Expanded(child: Text(_parkingNumber.toPersianDigits(), style: const TextStyle(decoration: TextDecoration.underline, fontWeight: FontWeight.w500))),
-                ]),
-              ),
-            )),
-            IconButton(tooltip: 'ویرایش شماره پارکینگ', visualDensity: VisualDensity.compact, onPressed: _editParkingNumber, icon: const Icon(Icons.edit_outlined, size: 18)),
+        Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+        infoRow(Icons.water_drop_outlined, 'مجموع بدهی آب', formatTomanAmount(building.totalWaterDebtFor(unitId))),
+        for (final bill in (building.waterDebtByUnitAndBill[unitId] ?? const <String, int>{}).entries) ...[
+          Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+          infoRow(Icons.receipt_long_outlined, 'قبض ${bill.key}', formatTomanAmount(bill.value)),
+        ],
+      ] else if (member.waterDebt > 0) ...[
+        Divider(height: 1, color: colors.outlineVariant.withOpacity(.5)),
+        infoRow(Icons.water_drop_outlined, 'بدهی آب', formatTomanAmount(member.waterDebt)),
+      ],
+    ];
+    final parking = unitId == null ? <Widget>[] : <Widget>[
+      Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+        decoration: BoxDecoration(color: colors.primaryContainer.withOpacity(.35), borderRadius: BorderRadius.circular(16), border: Border.all(color: colors.primary.withOpacity(.22))),
+        child: Row(children: [
+          Icon(Icons.local_parking_rounded, color: colors.primary, size: 22),
+          const SizedBox(width: 10),
+          Expanded(child: InkWell(
+            onTap: _showParkingMap,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(padding: const EdgeInsets.symmetric(vertical: 5), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('پارکینگ اختصاصی واحد', style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant)),
+              const SizedBox(height: 3),
+              Text(_parkingNumber.isEmpty ? 'تعیین نشده' : 'جای پارک ${_parkingNumber.toPersianDigits()}', style: TextStyle(fontWeight: FontWeight.w800, color: colors.primary, fontSize: 14)),
+            ])),
+          )),
+          IconButton(tooltip: 'ویرایش شماره پارکینگ', visualDensity: VisualDensity.compact, onPressed: _editParkingNumber, icon: Icon(Icons.edit_outlined, color: colors.primary)),
+          IconButton(tooltip: 'مشاهده نقشه پارکینگ', visualDensity: VisualDensity.compact, onPressed: _showParkingMap, icon: Icon(Icons.map_outlined, color: colors.primary)),
+        ]),
+      ),
+    ];
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 480),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Container(
+          padding: const EdgeInsets.all(14),
+          margin: const EdgeInsets.only(bottom: 12),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(begin: Alignment.topRight, end: Alignment.bottomLeft, colors: [colors.primaryContainer.withOpacity(.9), colors.surfaceContainerHighest.withOpacity(.7)]),
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Row(children: [
+            CircleAvatar(radius: 25, backgroundColor: colors.primary, child: Icon(Icons.person_rounded, color: colors.onPrimary, size: 26)),
+            const SizedBox(width: 12),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(displayName.isEmpty ? 'عضو ساختمان' : displayName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900), maxLines: 1, overflow: TextOverflow.ellipsis),
+              const SizedBox(height: 4),
+              Text(unitId == null ? 'عضو ساختمان' : 'واحد ${unitId.split('/').last.toPersianDigits()}', style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant)),
+            ])),
+            Container(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6), decoration: BoxDecoration(color: colors.tertiaryContainer, borderRadius: BorderRadius.circular(20)), child: Text('عضو', style: TextStyle(color: colors.onTertiaryContainer, fontWeight: FontWeight.w700, fontSize: 11))),
           ]),
         ),
-    ]);
+        section('اطلاعات سکونت', Icons.badge_outlined, personal),
+        section('وضعیت مالی واحد', Icons.account_balance_wallet_outlined, financial),
+        ...parking,
+        Padding(padding: const EdgeInsets.only(bottom: 2), child: Text('برای مشاهده محل پارکینگ، روی کارت پارکینگ بزنید.', textAlign: TextAlign.center, style: TextStyle(fontSize: 10, color: colors.onSurfaceVariant))),
+      ]),
+    );
   }
 }
 
@@ -5024,7 +5196,6 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
     b.fundReceivable = _moneyOf(_recvCtrl);
     b.sharedWaterDebt = _moneyOf(_waterCtrl);
     b.sharedPowerDebt = _moneyOf(_powerCtrl);
-    b.managerWage = _moneyOf(_wageCtrl);
     b.charter = _charterCtrl.text.trim();
     await _persistBuilding(b);
     if (mounted) setState(() {});
@@ -5032,34 +5203,72 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
   }
   void _syncApprovedMonthlyCharge() {
     final topic = b.chargeSettingTopic;
-    if (topic == null || topic.isActive) return;
-    final approved = topic.approvedAmount;
-    if (approved == null || approved == b.monthlyChargeAmount) return;
-    b.monthlyChargeAmount = approved;
-    unawaited(_persistBuilding(b));
-    widget.onBuildingChanged(b);
+    if (topic != null && (topic.mode == 'vote' || topic.mode == 'wage_vote') && !topic.isActive && !topic.approved && !topic.rejected) {
+      final required = (b.occupants.length ~/ 2) + 1;
+      if (topic.agreeCount >= required) {
+        topic.approved = true;
+        if (topic.mode == 'wage_vote') {
+          b.managerWage = topic.amount;
+          b.chargeNotices.add(_ChargeNotice(
+            id: 'wage-approved-${topic.createdAt.microsecondsSinceEpoch}',
+            title: 'دستمزد مدیر تصویب شد',
+            message: 'مبلغ ${formatTomanAmount(topic.amount)} با رأی اعضا به‌عنوان دستمزد مدیر ساختمان ${b.name} ثبت شد.',
+            type: 'manual',
+          ));
+        } else {
+          b.scheduleMonthlyCharge(topic.amount, immediate: b.monthlyChargeSchedule.isEmpty);
+          b.applyDueMonthlyCharges();
+          b.chargeNotices.add(_ChargeNotice(id: 'charge-approved-${topic.createdAt.microsecondsSinceEpoch}', title: 'شارژ ماهانه تصویب شد', message: 'مبلغ ${formatTomanAmount(topic.amount)} برای ساختمان ${b.name} تصویب شد.', type: 'manual'));
+        }
+        unawaited(_persistBuilding(b));
+        widget.onBuildingChanged(b);
+      } else {
+        topic.rejected = true;
+        unawaited(_persistBuilding(b));
+      }
+    }
+    if (b.applyDueMonthlyCharges()) {
+      unawaited(_persistBuilding(b));
+      widget.onBuildingChanged(b);
+    }
   }
 
   Future<void> _showManagerWageDialog() async {
-    final controller = TextEditingController(
-      text: _wageCtrl.text.replaceAll(',', '').trim(),
-    );
+    final currentTopic = b.chargeSettingTopic;
+    if (currentTopic != null &&
+        currentTopic.mode == 'wage_vote' &&
+        currentTopic.isActive) {
+      await _openChargeTopic(b, isManager: true);
+      return;
+    }
 
+    final controller = TextEditingController();
+    final formKey = GlobalKey<FormState>();
     final amount = await showDialog<int>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('دستمزد مدیر'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          textDirection: TextDirection.ltr,
-          inputFormatters: [
-            FilteringTextInputFormatter.digitsOnly,
-            ThousandsSeparatorInputFormatter(),
-          ],
-          decoration: const InputDecoration(
-            labelText: 'مبلغ دستمزد مدیر (تومان)',
+        title: const Text('پیشنهاد دستمزد مدیر برای رأی‌گیری'),
+        content: Form(
+          key: formKey,
+          child: TextFormField(
+            controller: controller,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            textDirection: TextDirection.ltr,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              ThousandsSeparatorInputFormatter(),
+            ],
+            decoration: const InputDecoration(
+              labelText: 'مبلغ پیشنهادی دستمزد (تومان)',
+              helperText: 'مبلغ فقط پس از تصویب رأی‌گیری ثبت می‌شود.',
+            ),
+            validator: (value) {
+              final parsed = parseTomanAmount(value ?? '');
+              return parsed == null || parsed < 100000 || parsed > 100000000
+                  ? 'مبلغ باید بین ۱۰۰ هزار تا ۱۰۰ میلیون تومان باشد.'
+                  : null;
+            },
           ),
         ),
         actions: [
@@ -5069,27 +5278,40 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
           ),
           FilledButton(
             onPressed: () {
-              final value = parseTomanAmount(controller.text.trim());
-              if (value == null) return;
-              Navigator.pop(dialogContext, value);
+              if (formKey.currentState?.validate() == true) {
+                Navigator.pop(dialogContext, parseTomanAmount(controller.text));
+              }
             },
-            child: const Text('ذخیره'),
+            child: const Text('ایجاد رأی‌گیری'),
           ),
         ],
       ),
     );
-
     controller.dispose();
+    if (amount == null || !mounted) return;
 
-    if (amount == null) return;
-
-    b.managerWage = amount;
-    _wageCtrl.text = amount.toString();
+    final now = DateTime.now();
+    final topic = _ChargeSettingTopic(
+      'رأی‌گیری تعیین دستمزد مدیر ${b.name}',
+      mode: 'wage_vote',
+      amount: amount,
+      createdAt: now,
+      deadline: now.add(const Duration(days: 7)),
+    );
+    b.chargeSettingTopic = topic;
+    b.chargeNotices.add(_ChargeNotice(
+      id: 'vote-wage-${now.microsecondsSinceEpoch}',
+      title: 'رأی‌گیری تعیین دستمزد مدیر در ساختمان ${b.name}',
+      message: 'مدیر مبلغ ${formatTomanAmount(amount)} را به‌عنوان دستمزد پیشنهادی مطرح کرده است. برای ثبت رأی، این اعلان را باز کنید.',
+      type: 'wage_vote',
+      createdAt: now,
+      topicId: 'wage-${now.microsecondsSinceEpoch}',
+    ));
     await _persistBuilding(b);
-
+    widget.onBuildingChanged(b);
     if (mounted) {
       setState(() {});
-      _toast('دستمزد مدیر با موفقیت ذخیره شد.');
+      await _openChargeTopic(b, isManager: true);
     }
   }
 
@@ -5200,22 +5422,194 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
     final member = b.occupants[key];
     final action = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('واحد ${unit.toString().toPersianDigits()} — طبقه ${floor.toPersianDigits()}'),
-        content: member == null
-            ? const Text('این واحد خالی است. آیا می‌خواهید در این واحد مستقر شوید یا ساکن ثبت کنید؟')
-            : SingleChildScrollView(child: _MemberInfoContent(building: b, member: member, unitId: key)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, 'no'), child: const Text('بستن')),
-          if (member == null) TextButton(onPressed: () => Navigator.pop(dialogContext, 'register'), child: const Text('ثبت ساکن')),
-          if (member != null) ...[
-            TextButton(onPressed: () => Navigator.pop(dialogContext, 'delete'), child: const Text('حذف عضو')),
-            TextButton(onPressed: () => Navigator.pop(dialogContext, 'move'), child: const Text('تغییر واحد')),
-            TextButton(onPressed: () => Navigator.pop(dialogContext, 'edit'), child: const Text('ویرایش عضو')),
-          ],
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'self'), child: const Text('استقرار من')),
-        ],
-      ),
+      barrierDismissible: true,
+      builder: (dialogContext) {
+        final screen = MediaQuery.sizeOf(dialogContext);
+        final colors = Theme.of(dialogContext).colorScheme;
+        final actionWidth = ((screen.width - 88) / 2).clamp(132.0, 220.0).toDouble();
+
+        Widget actionTile({
+          required String value,
+          required String label,
+          required IconData icon,
+          bool destructive = false,
+        }) {
+          return SizedBox(
+            width: actionWidth,
+            height: 48,
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.pop(dialogContext, value),
+              icon: Icon(icon, size: 18),
+              label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: destructive ? colors.error : colors.onSurface,
+                side: BorderSide(
+                  color: destructive
+                      ? colors.error.withOpacity(.35)
+                      : colors.outlineVariant,
+                ),
+                backgroundColor: destructive
+                    ? colors.errorContainer.withOpacity(.16)
+                    : colors.surfaceContainerLow,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+              ),
+            ),
+          );
+        }
+
+        return Dialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 22),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+          clipBehavior: Clip.antiAlias,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: 520,
+              maxHeight: screen.height * .88,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 15, 12, 12),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: colors.primaryContainer,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(Icons.apartment_rounded, color: colors.primary),
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Text(
+                          'واحد ${unit.toString().toPersianDigits()} — طبقه ${floor.toString().toPersianDigits()}',
+                          style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'بستن',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => Navigator.pop(dialogContext, 'no'),
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: colors.outlineVariant),
+                Flexible(
+                  fit: FlexFit.loose,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+                    child: member == null
+                        ? Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(18),
+                            decoration: BoxDecoration(
+                              color: colors.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: colors.outlineVariant),
+                            ),
+                            child: const Column(
+                              children: [
+                                Icon(Icons.person_add_alt_1_rounded, size: 34),
+                                SizedBox(height: 9),
+                                Text(
+                                  'این واحد خالی است',
+                                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                                ),
+                                SizedBox(height: 5),
+                                Text(
+                                  'می‌توانید یک ساکن ثبت کنید یا خودتان در این واحد مستقر شوید.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(height: 1.6, fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          )
+                        : _MemberInfoContent(
+                            building: b,
+                            member: member,
+                            unitId: key,
+                          ),
+                  ),
+                ),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceContainerLow.withOpacity(.72),
+                    border: Border(top: BorderSide(color: colors.outlineVariant)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          actionTile(
+                            value: 'no',
+                            label: 'بستن',
+                            icon: Icons.close_rounded,
+                          ),
+                          if (member == null)
+                            actionTile(
+                              value: 'register',
+                              label: 'ثبت ساکن',
+                              icon: Icons.person_add_alt_1_rounded,
+                            ),
+                          if (member != null) ...[
+                            actionTile(
+                              value: 'delete',
+                              label: 'حذف عضو',
+                              icon: Icons.person_remove_alt_1_rounded,
+                              destructive: true,
+                            ),
+                            actionTile(
+                              value: 'move',
+                              label: 'تغییر واحد',
+                              icon: Icons.swap_horiz_rounded,
+                            ),
+                            actionTile(
+                              value: 'edit',
+                              label: 'ویرایش عضو',
+                              icon: Icons.edit_outlined,
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 9),
+                      SizedBox(
+                        height: 50,
+                        child: FilledButton.icon(
+                          onPressed: () => Navigator.pop(dialogContext, 'self'),
+                          icon: const Icon(Icons.home_work_outlined),
+                          label: const Text(
+                            'استقرار من',
+                            style: TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
     if (!mounted || action == null || action == 'no') return;
             if (action == 'self') {
@@ -5521,23 +5915,44 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
   }
 
   Future<void> _createChargeTopic() async {
-    final controller = TextEditingController(text: 'تعیین شارژ');
+    final mode = await showDialog<String>(context: context, builder: (dialogContext) => AlertDialog(
+      title: const Text('روش تعیین شارژ ساختمان'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(leading: const Icon(Icons.edit_note_rounded), title: const Text('ثبت شارژ دستی'), subtitle: const Text('ثبت مستقیم مبلغ توسط مدیر برای تمام واحدها'), onTap: () => Navigator.pop(dialogContext, 'manual')),
+        const Divider(),
+        ListTile(leading: const Icon(Icons.how_to_vote_rounded), title: const Text('ثبت شارژ با رأی‌گیری'), subtitle: const Text('تصویب مبلغ پیشنهادی مدیر با رأی اعضا'), onTap: () => Navigator.pop(dialogContext, 'vote')),
+      ]),
+      actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف'))],
+    ));
+    if (mode == null || !mounted) return;
     final amountController = TextEditingController();
     final formKey = GlobalKey<FormState>();
-    final result = await showDialog<(String, int)>(context: context, builder: (dialogContext) => AlertDialog(
-      title: const Text('ایجاد موضوع شارژ'),
-      content: Form(key: formKey, child: Column(mainAxisSize: MainAxisSize.min, children: [
-        TextFormField(controller: controller, autofocus: true, decoration: const InputDecoration(labelText: 'عنوان موضوع'), validator: (v) => v == null || v.trim().isEmpty ? 'عنوان را وارد کنید.' : null),
-        TextFormField(controller: amountController, keyboardType: TextInputType.number, inputFormatters: [FilteringTextInputFormatter.digitsOnly, ThousandsSeparatorInputFormatter()], decoration: const InputDecoration(labelText: 'مبلغ پیشنهادی مدیر', suffixText: 'تومان'), validator: (v) { final n = parseTomanAmount(v ?? ''); return n == null || n < 100000 || n > 10000000 || n % 100000 != 0 ? 'مبلغ باید بین ۱۰۰ هزار تا ۱۰ میلیون و مضربی از ۱۰۰ هزار باشد.' : null; }),
-      ])),
-      actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف')), FilledButton(onPressed: () { if (!formKey.currentState!.validate()) return; Navigator.pop(dialogContext, (controller.text.trim(), parseTomanAmount(amountController.text)!)); }, child: const Text('ایجاد و بازکردن'))],
+    final amount = await showDialog<int>(context: context, builder: (dialogContext) => AlertDialog(
+      title: Text(mode == 'manual' ? 'ثبت دستی شارژ ماهانه' : 'پیشنهاد مبلغ برای رأی‌گیری'),
+      content: Form(key: formKey, child: TextFormField(controller: amountController, autofocus: true, keyboardType: TextInputType.number, inputFormatters: [FilteringTextInputFormatter.digitsOnly, ThousandsSeparatorInputFormatter()], decoration: const InputDecoration(labelText: 'مبلغ شارژ ماهانه', suffixText: 'تومان'), validator: (v) { final n = parseTomanAmount(v ?? ''); return n == null || n < 100000 || n > 10000000 ? 'مبلغ باید بین ۱۰۰ هزار تا ۱۰ میلیون تومان باشد.' : null; })),
+      actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف')), FilledButton(onPressed: () { if (formKey.currentState!.validate()) Navigator.pop(dialogContext, parseTomanAmount(amountController.text)); }, child: const Text('ثبت'))],
     ));
-    controller.dispose(); amountController.dispose();
-    if (result == null) return;
-    setState(() => b.chargeSettingTopic = _ChargeSettingTopic(result.$1, initialAmount: result.$2, managerName: widget.managerName));
-    await _persistBuilding(b);
-    widget.onBuildingChanged(b);
-    await _openChargeTopic(b, isManager: true);
+    amountController.dispose();
+    if (amount == null) return;
+    final now = DateTime.now();
+    final topic = _ChargeSettingTopic('تعیین شارژ ${b.name}', mode: mode, amount: amount, createdAt: now);
+    if (mode == 'manual') {
+      topic.approved = true;
+      b.scheduleMonthlyCharge(amount, immediate: b.monthlyChargeSchedule.isEmpty);
+      b.applyDueMonthlyCharges();
+      b.chargeSettingTopic = topic;
+      b.chargeNotices.add(_ChargeNotice(id: 'manual-charge-${now.microsecondsSinceEpoch}', title: 'ثبت دستی شارژ ساختمان', message: 'مدیر ساختمان ${b.name} مبلغ ${formatTomanAmount(amount)} را به‌صورت دستی به‌عنوان شارژ ماهانه ثبت کرده و از تعیین مبلغ با رأی‌گیری استفاده نکرده است.', type: 'manual'));
+      await _persistBuilding(b);
+      widget.onBuildingChanged(b);
+      if (mounted) setState(() {});
+      _toast('شارژ دستی ثبت شد و برای تمام واحدها در بدهی ماهانه اعمال می‌شود.');
+    } else {
+      b.chargeSettingTopic = topic;
+      b.chargeNotices.add(_ChargeNotice(id: 'vote-charge-${now.microsecondsSinceEpoch}', title: 'رأی‌گیری تعیین شارژ در ساختمان ${b.name}', message: 'مدیر مبلغ ${formatTomanAmount(amount)} را برای شارژ ماهانه پیشنهاد کرده است. برای ثبت رأی، این اعلان را باز کنید.', type: 'vote', topicId: 'charge-${now.microsecondsSinceEpoch}'));
+      await _persistBuilding(b);
+      widget.onBuildingChanged(b);
+      await _openChargeTopic(b, isManager: true);
+    }
   }
 
   Future<void> _openChargeTopic(_Building building, {required bool isManager}) async {
@@ -5882,7 +6297,7 @@ Card(
                 b.fundBalance.toPersianDigits(), 'موجودی صندوق',
                 onTap: () => _showFundBalanceDialog(b)),
               _summaryMetric(context, tileWidth, Icons.payments_rounded,
-                formatTomanAmount(b.managerWage), 'دستمزد مدیر',
+                formatTomanAmount(b.managerWage), 'دستمزد مدیر • ثبت با رأی‌گیری',
                 onTap: _showManagerWageDialog),
               _summaryMetric(context, tileWidth, Icons.receipt_long_rounded,
                 formatTomanAmount(b.monthlyChargeAmount), 'شارژ ماهانه'),
@@ -5950,14 +6365,14 @@ Card(
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                     decoration: BoxDecoration(color: colors.secondaryContainer, borderRadius: BorderRadius.circular(20)),
-                    child: Text('موضوع فعال', style: TextStyle(fontSize: 10, color: colors.onSecondaryContainer, fontWeight: FontWeight.w700)),
+                    child: Text(b.chargeSettingTopic!.approved ? 'مصوب' : b.chargeSettingTopic!.rejected ? 'رد شده' : b.chargeSettingTopic!.isActive ? 'در انتظار رأی' : 'پایان‌یافته', style: TextStyle(fontSize: 10, color: colors.onSecondaryContainer, fontWeight: FontWeight.w700)),
                   ),
               ]),
               const SizedBox(height: 7),
               Text(
                 b.chargeSettingTopic == null
-                    ? 'برای تعیین شارژ ماهانه، موضوع رأی‌گیری ایجاد کنید.'
-                    : 'موضوع فعال: ${b.chargeSettingTopic!.title}',
+                    ? 'روش ثبت دستی یا تعیین شارژ با رأی‌گیری را انتخاب کنید.'
+                    : 'مبلغ: ${formatTomanAmount(b.chargeSettingTopic!.amount)} • ${b.chargeSettingTopic!.approved ? 'مصوب' : b.chargeSettingTopic!.rejected ? 'رد شده' : 'در انتظار رأی'}',
                 style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
               ),
               if (b.monthlyChargeAmount > 0)
@@ -5970,13 +6385,13 @@ Card(
               FilledButton.icon(
                 onPressed: _createChargeTopic,
                 icon: const Icon(Icons.add_circle_outline, size: 19),
-                label: Text(b.chargeSettingTopic == null ? 'ایجاد رأی‌گیری تعیین شارژ' : 'ایجاد موضوع تعیین شارژ جدید'),
+                label: const Text('انتخاب روش تعیین شارژ'),
               ),
               if (b.chargeSettingTopic != null)
                 TextButton.icon(
                   onPressed: () => _openChargeTopic(b, isManager: true),
                   icon: const Icon(Icons.open_in_new, size: 17),
-                  label: const Text('مشاهده رأی‌گیری تعیین شارژ'),
+                  label: const Text('مشاهده وضعیت تعیین شارژ'),
                 ),
             ]),
           ),
@@ -6734,6 +7149,223 @@ class _SpecialtySelectionPageState extends State<_SpecialtySelectionPage> {
   }
 }
 
+
+class _ChargeNoticesPanel extends StatefulWidget {
+  const _ChargeNoticesPanel({
+    required this.currentBuilding,
+    required this.userId,
+    required this.onOpen,
+  });
+  final _Building? currentBuilding;
+  final String userId;
+  final Future<void> Function(_Building building, _ChargeNotice notice) onOpen;
+
+  @override
+  State<_ChargeNoticesPanel> createState() => _ChargeNoticesPanelState();
+}
+
+class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
+  String _sort = 'newest';
+  String _buildingFilter = 'all';
+  final Set<String> _selected = <String>{};
+
+  List<_Building> get _buildings {
+    final result = <_Building>[];
+    for (final b in AppSharedState.instance.buildings.values) {
+      if (!result.any((x) => identical(x, b))) result.add(b);
+    }
+    final current = widget.currentBuilding;
+    if (current != null && !result.any((x) => identical(x, current))) result.add(current);
+    return result;
+  }
+
+  String _buildingKey(_Building b) =>
+      (b.recordId?.isNotEmpty == true) ? b.recordId! : '${b.name.trim()}|${b.address.trim()}';
+
+  String _key(_Building b, _ChargeNotice n) => '${_buildingKey(b)}|${n.id}';
+
+  List<({ _Building building, _ChargeNotice notice })> get _visible {
+    final all = <({ _Building building, _ChargeNotice notice })>[];
+    for (final b in _buildings) {
+      if (_buildingFilter != 'all' && _buildingKey(b) != _buildingFilter) continue;
+      for (final n in b.chargeNotices) {
+        if (!n.deletedByUsers.contains(widget.userId)) all.add((building: b, notice: n));
+      }
+    }
+    all.sort((a, b) {
+      if (_sort == 'building') {
+        final c = a.building.name.compareTo(b.building.name);
+        return c != 0 ? c : b.notice.createdAt.compareTo(a.notice.createdAt);
+      }
+      return _sort == 'oldest'
+          ? a.notice.createdAt.compareTo(b.notice.createdAt)
+          : b.notice.createdAt.compareTo(a.notice.createdAt);
+    });
+    return all;
+  }
+
+  Future<void> _deleteSelected() async {
+    final items = _visible.where((e) => _selected.contains(_key(e.building, e.notice))).toList();
+    for (final e in items) { e.notice.deletedByUsers.add(widget.userId); }
+    for (final b in items.map((e) => e.building).toSet()) { await _persistBuilding(b); }
+    if (mounted) setState(() => _selected.clear());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final items = _visible;
+    final buildings = _buildings;
+    final unread = items.where((e) => !e.notice.seenByUsers.contains(widget.userId)).length;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(children: [
+        Expanded(child: Text('اعلان‌های ساختمان', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800))),
+        Text('${unread.toPersianDigits()} خوانده‌نشده', style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant)),
+      ]),
+      const SizedBox(height: 8),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        SizedBox(width: 175, child: DropdownButtonFormField<String>(
+          value: _sort, isExpanded: true, decoration: const InputDecoration(labelText: 'مرتب‌سازی', isDense: true),
+          items: const [
+            DropdownMenuItem(value: 'newest', child: Text('جدیدترین تاریخ')),
+            DropdownMenuItem(value: 'oldest', child: Text('قدیمی‌ترین تاریخ')),
+            DropdownMenuItem(value: 'building', child: Text('بر اساس ساختمان')),
+          ],
+          onChanged: (v) => setState(() => _sort = v ?? 'newest'),
+        )),
+        if (buildings.length > 1)
+          SizedBox(width: 190, child: DropdownButtonFormField<String>(
+            value: buildings.any((b) => _buildingKey(b) == _buildingFilter) ? _buildingFilter : 'all',
+            isExpanded: true, decoration: const InputDecoration(labelText: 'فیلتر ساختمان', isDense: true),
+            items: [
+              const DropdownMenuItem(value: 'all', child: Text('همه ساختمان‌ها')),
+              ...buildings.map((b) => DropdownMenuItem(value: _buildingKey(b), child: Text(b.name, overflow: TextOverflow.ellipsis))),
+            ],
+            onChanged: (v) => setState(() => _buildingFilter = v ?? 'all'),
+          )),
+      ]),
+      if (items.isNotEmpty) ...[
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => setState(() {
+                  if (_selected.length == items.length) {
+                    _selected.clear();
+                  } else {
+                    _selected
+                      ..clear()
+                      ..addAll(items.map((e) => _key(e.building, e.notice)));
+                  }
+                }),
+                icon: const Icon(Icons.select_all_rounded, size: 18),
+                label: Text(_selected.length == items.length ? 'لغو انتخاب' : 'انتخاب همه'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: _selected.isEmpty ? null : _deleteSelected,
+                icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                label: Text('حذف انتخاب‌شده‌ها${_selected.isEmpty ? '' : ' (${_selected.length})'}'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+      if (items.isEmpty)
+        const Card(
+          child: Padding(
+            padding: EdgeInsets.all(18),
+            child: Center(child: Text('اعلان مالی یا رأی‌گیری برای نمایش وجود ندارد.')),
+          ),
+        )
+      else
+        // این بخش داخل ListView اصلی صفحه اعلان‌ها قرار دارد؛ بنابراین از
+        // ListView تو در تو استفاده نمی‌کنیم تا خطاهای Sliver رخ ندهد.
+        Column(
+          children: items.map((entry) {
+            final notice = entry.notice;
+            final building = entry.building;
+            final isRead = notice.seenByUsers.contains(widget.userId);
+            final key = _key(building, notice);
+            return Opacity(
+              opacity: isRead ? .55 : 1,
+              child: Card(
+                key: ValueKey<String>(key),
+                margin: const EdgeInsets.only(bottom: 9),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CheckboxListTile(
+                      value: _selected.contains(key),
+                      onChanged: (v) => setState(() {
+                        if (v == true) {
+                          _selected.add(key);
+                        } else {
+                          _selected.remove(key);
+                        }
+                      }),
+                      controlAffinity: ListTileControlAffinity.leading,
+                      secondary: Icon(
+                        (notice.type == 'vote' || notice.type == 'wage_vote')
+                            ? Icons.how_to_vote_rounded
+                            : Icons.payments_rounded,
+                        color: isRead ? colors.onSurfaceVariant : colors.primary,
+                      ),
+                      title: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => widget.onOpen(building, notice),
+                        child: Text(
+                          notice.title,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: isRead ? colors.onSurfaceVariant : colors.onSurface,
+                          ),
+                        ),
+                      ),
+                      subtitle: Text(
+                        '${building.name} • ${_formatPersianDateTime(notice.createdAt)}\n${notice.message}',
+                        maxLines: 4,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      isThreeLine: true,
+                    ),
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: TextButton.icon(
+                        onPressed: () async {
+                          notice.deletedByUsers.add(widget.userId);
+                          await _persistBuilding(building);
+                          if (mounted) {
+                            setState(() => _selected.remove(key));
+                          }
+                        },
+                        icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                        label: const Text('حذف اعلان'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }).toList(growable: false),
+        ),
+    ]);
+  }
+}
+
 class _FeatureHub extends StatelessWidget {
   const _FeatureHub({
     required this.index,
@@ -6744,6 +7376,8 @@ class _FeatureHub extends StatelessWidget {
     this.onRefreshRequested,
     this.supportReplyNotifications = const <Map<String, dynamic>>[],
     this.onSupportNotificationOpened,
+    this.onSupportNotificationDeleted,
+    this.onChargeNoticeOpened,
   });
 
   final int index;
@@ -6754,6 +7388,8 @@ class _FeatureHub extends StatelessWidget {
   final Future<void> Function()? onRefreshRequested;
   final List<Map<String, dynamic>> supportReplyNotifications;
   final Future<void> Function(Map<String, dynamic> notification)? onSupportNotificationOpened;
+  final Future<void> Function(Map<String, dynamic> notification)? onSupportNotificationDeleted;
+  final Future<void> Function(_Building building, _ChargeNotice notice)? onChargeNoticeOpened;
 
   @override
   Widget build(BuildContext context) {
@@ -6775,7 +7411,7 @@ class _FeatureHub extends StatelessWidget {
       ]);
     }
     final announcementTasks = index == 2
-        ? (building?.tasks.where((task) => task.isInAnnouncementWindow && !task.seenByUsers.contains(userId)).toList() ?? <_ScheduledTask>[])
+        ? (building?.tasks.where((task) => task.isInAnnouncementWindow && !task.deletedByUsers.contains(userId)).toList() ?? <_ScheduledTask>[])
         : <_ScheduledTask>[];
     final items = index == 1
         ? <_FeatureItem>[
@@ -6813,10 +7449,13 @@ class _FeatureHub extends StatelessWidget {
           await Future<void>.delayed(const Duration(milliseconds: 600));
         }
       },
-      child: ListView(
+      child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
-        children: [
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
           Text(index == 1 ? 'خدمات' : index == 2 ? 'اطلاعیه‌ها' : 'پرداخت‌ها',
               style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
           const SizedBox(height: 12),
@@ -6825,21 +7464,75 @@ class _FeatureHub extends StatelessWidget {
             const SizedBox(height: 8),
             ...supportReplyNotifications.map((notification) => Padding(
               padding: const EdgeInsets.only(bottom: 10),
-              child: Card(
-                child: ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: Theme.of(context).colorScheme.primaryContainer,
-                    child: Icon(Icons.support_agent_rounded, color: Theme.of(context).colorScheme.primary),
+              child: Opacity(
+                opacity: notification['isRead'] == true ? .55 : 1,
+                child: Card(
+                  child: ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+                      child: Icon(Icons.support_agent_rounded, color: Theme.of(context).colorScheme.primary),
+                    ),
+                    title: Text('پاسخ تیکت: ${notification['subject'] ?? 'پشتیبانی'}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: const Text('پشتیبانی به تیکت شما پاسخ داده است. برای مشاهده لمس کنید.'),
+                    trailing: IconButton(
+                      tooltip: 'حذف اعلان',
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      onPressed: () => onSupportNotificationDeleted?.call(notification),
+                    ),
+                    onTap: () => onSupportNotificationOpened?.call(notification),
                   ),
-                  title: Text('پاسخ تیکت: ${notification['subject'] ?? 'پشتیبانی'}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: const Text('پشتیبانی به تیکت شما پاسخ داده است. برای مشاهده لمس کنید.'),
-                  trailing: Icon(Icons.circle, size: 9, color: Theme.of(context).colorScheme.error),
-                  onTap: () => onSupportNotificationOpened?.call(notification),
                 ),
               ),
             )),
             const SizedBox(height: 8),
           ],
+          if (index == 2 && (supportReplyNotifications.isNotEmpty ||
+              AppSharedState.instance.buildings.values.any((b) =>
+                  b.chargeNotices.any((n) => !n.deletedByUsers.contains(userId)) ||
+                  b.tasks.any((t) => t.isInAnnouncementWindow && !t.deletedByUsers.contains(userId))))) ...[
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                icon: const Icon(Icons.delete_sweep_outlined),
+                label: const Text('حذف همه اعلان‌ها'),
+                onPressed: () async {
+                  final confirmed = await showDialog<bool>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: const Text('حذف همه اعلان‌ها'),
+                      content: const Text('تمام اعلان‌های فعلی این حساب کاربری حذف شوند؟'),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('انصراف')),
+                        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف همه')),
+                      ],
+                    ),
+                  );
+                  if (confirmed != true) return;
+                  final affected = <_Building>{...AppSharedState.instance.buildings.values};
+                  if (building != null) affected.add(building!);
+                  for (final b in affected) {
+                    for (final notice in b.chargeNotices) {
+                      notice.deletedByUsers.add(userId);
+                    }
+                    for (final task in b.tasks) {
+                      if (task.isInAnnouncementWindow) task.deletedByUsers.add(userId);
+                    }
+                    await _persistBuilding(b);
+                  }
+                  for (final notification in supportReplyNotifications) {
+                    await onSupportNotificationDeleted?.call(notification);
+                  }
+                  if (onRefreshRequested != null) await onRefreshRequested!();
+                },
+              ),
+            ),
+          ],
+          if (index == 2)
+            _ChargeNoticesPanel(
+              currentBuilding: building,
+              userId: userId,
+              onOpen: (b, notice) => onChargeNoticeOpened?.call(b, notice) ?? Future<void>.value(),
+            ),
           if (grid.isNotEmpty) ...[
             GridView.count(
               crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
@@ -6867,20 +7560,33 @@ class _FeatureHub extends StatelessWidget {
             const SizedBox(height: 16),
           ],
           if (index == 2) ...[
-            if (announcementTasks.isEmpty && supportReplyNotifications.isEmpty)
+            if (announcementTasks.isEmpty && supportReplyNotifications.isEmpty && !AppSharedState.instance.buildings.values.any((b) => b.chargeNotices.any((n) => !n.deletedByUsers.contains(userId))))
               const Card(child: Padding(padding: EdgeInsets.all(20), child: Center(child: Text('در حال حاضر اعلان خوانده‌نشده‌ای وجود ندارد.')))),
             ...announcementTasks.map((task) => Padding(
               padding: const EdgeInsets.only(bottom: 12),
-              child: Card(child: ListTile(
-                leading: CircleAvatar(child: Icon(task.isDue ? Icons.notifications_active_outlined : Icons.event_available_outlined, color: task.isDue ? Theme.of(context).colorScheme.error : null)),
-                title: Text(task.title, style: const TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: Padding(padding: const EdgeInsets.only(top: 6), child: Text('${task.isDue ? 'یادآور فعال — سررسید شده' : 'سررسید'}: ${_formatPersianDateTime(task.dueAt)}\nتاریخ و ساعت ایجاد: ${_formatPersianDateTime(task.createdAt)}')),
-                isThreeLine: true,
-                onTap: () async {
-                  if (!task.seenByUsers.add(userId)) return;
-                  await onTaskSeen?.call(task);
-                },
-              )),
+              child: Opacity(
+                opacity: task.seenByUsers.contains(userId) ? .55 : 1,
+                child: Card(child: ListTile(
+                  leading: CircleAvatar(child: Icon(task.isDue ? Icons.notifications_active_outlined : Icons.event_available_outlined, color: task.isDue ? Theme.of(context).colorScheme.error : null)),
+                  title: Text(task.title, style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Padding(padding: const EdgeInsets.only(top: 6), child: Text('${task.isDue ? 'یادآور فعال — سررسید شده' : 'سررسید'}: ${_formatPersianDateTime(task.dueAt)}\nتاریخ و ساعت ایجاد: ${_formatPersianDateTime(task.createdAt)}')),
+                  isThreeLine: true,
+                  trailing: IconButton(
+                    tooltip: 'حذف اعلان',
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    onPressed: () async {
+                      task.deletedByUsers.add(userId);
+                      final activeBuilding = building;
+                      if (activeBuilding != null) await _persistBuilding(activeBuilding);
+                      if (onRefreshRequested != null) await onRefreshRequested!();
+                    },
+                  ),
+                  onTap: () async {
+                    if (!task.seenByUsers.add(userId)) return;
+                    await onTaskSeen?.call(task);
+                  },
+                )),
+              ),
             )),
           ],
           ...items.map((item) => Padding(
@@ -6894,7 +7600,9 @@ class _FeatureHub extends StatelessWidget {
               onTap: () => open(item),
             )),
           )),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -7654,3 +8362,4 @@ class _FeaturePageState extends State<_FeaturePage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 }
+R
