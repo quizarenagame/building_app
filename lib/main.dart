@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:pocketbase/pocketbase.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:http/http.dart' as http;
 
 // نقشه پارکینگ ارسالی کاربر؛ به‌صورت داخلی نگهداری می‌شود تا فایل دارایی جداگانه لازم نباشد.
 const String _parkingMapBase64 =
@@ -1144,7 +1146,7 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
   'financial_debt_by_unit': b.financialDebtByUnitId,
   'monthly_charge_schedule': [for (final entry in b.monthlyChargeSchedule) {'amount': entry.amount, 'effectiveMonth': entry.effectiveMonth}],
   'monthly_charge_applied_months': b.monthlyChargeAppliedMonths.toList(),
-  'charge_notices': [for (final notice in b.chargeNotices) {'id': notice.id, 'title': notice.title, 'message': notice.message, 'type': notice.type, 'createdAt': notice.createdAt.toIso8601String(), 'topicId': notice.topicId, 'seenByUsers': notice.seenByUsers.toList(), 'deletedByUsers': notice.deletedByUsers.toList()}],
+  'charge_notices': [for (final notice in b.chargeNotices) {'id': notice.id, 'title': notice.title, 'message': notice.message, 'type': notice.type, 'createdAt': notice.createdAt.toIso8601String(), 'topicId': notice.topicId, 'remoteId': notice.remoteId, 'seenByUsers': notice.seenByUsers.toList(), 'deletedByUsers': notice.deletedByUsers.toList()}],
   'charter': b.charter,
   'polls': [
     for (final poll in b.polls)
@@ -1319,7 +1321,7 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
       final item = Map<String, dynamic>.from(raw);
       final id = (item['id'] ?? '').toString();
       if (id.isEmpty) continue;
-      final notice = _ChargeNotice(id: id, title: (item['title'] ?? '').toString(), message: (item['message'] ?? '').toString(), type: (item['type'] ?? 'manual').toString(), createdAt: DateTime.tryParse((item['createdAt'] ?? '').toString()), topicId: item['topicId']?.toString());
+      final notice = _ChargeNotice(id: id, title: (item['title'] ?? '').toString(), message: (item['message'] ?? '').toString(), type: (item['type'] ?? 'manual').toString(), createdAt: DateTime.tryParse((item['createdAt'] ?? '').toString()), topicId: item['topicId']?.toString(), remoteId: item['remoteId']?.toString());
       if (item['seenByUsers'] is List) notice.seenByUsers.addAll((item['seenByUsers'] as List).map((e) => e.toString()));
       if (item['deletedByUsers'] is List) notice.deletedByUsers.addAll((item['deletedByUsers'] as List).map((e) => e.toString()));
       b.chargeNotices.add(notice);
@@ -1405,6 +1407,25 @@ Future<void> _persistBuilding(_Building b) async {
     await pb.collection('buildings').update(id, body: {'name': b.name, 'address': b.address, 'floors_data': structure});
   } catch (_) {
     try { await pb.collection('buildings').update(id, body: {'name': b.name, 'address': b.address, 'floors': structure['floors']}); } catch (_) {}
+  }
+}
+
+Future<void> _publishBuildingNotification(_Building building, _ChargeNotice notice) async {
+  final buildingId = building.recordId;
+  final user = pb.authStore.record;
+  if (buildingId == null || buildingId.isEmpty || user == null) return;
+  try {
+    final record = await pb.collection('notifications').create(body: {
+      'building': buildingId,
+      'title': notice.title,
+      'message': notice.message,
+      'type': notice.type,
+      'topic_id': notice.topicId ?? '',
+      'created_by': user.id,
+    });
+    notice.remoteId = record.id;
+  } catch (e) {
+    debugPrint('Shared notification could not be published: $e');
   }
 }
 
@@ -1850,6 +1871,7 @@ class _ChargeNotice {
     required this.type,
     DateTime? createdAt,
     this.topicId,
+    this.remoteId,
   }) : createdAt = createdAt ?? DateTime.now();
   final String id;
   final String title;
@@ -1857,6 +1879,7 @@ class _ChargeNotice {
   final String type; // manual | vote
   final DateTime createdAt;
   final String? topicId;
+  String? remoteId;
   final Set<String> seenByUsers = <String>{};
   final Set<String> deletedByUsers = <String>{};
 }
@@ -4225,20 +4248,18 @@ class _ResidentBuildingDetailPage extends StatelessWidget {
               },
             ),
           ),
-          const SizedBox(height: 14),
-
-          // دسترسی به رأی‌گیری از صفحه اصلی ساختمان، زیر اعضا و طبقات
+          const SizedBox(height: 9),
           Card(
             elevation: 1,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             child: ListTile(
-              leading: const Icon(Icons.how_to_vote_rounded, color: Colors.teal),
-              title: const Text('رأی‌گیری ساختمان', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-              subtitle: const Text('مشاهده و ثبت پیشنهادهای رأی‌گیری ساختمان', style: TextStyle(fontSize: 12)),
+              leading: const Icon(Icons.forum_rounded, color: Colors.teal),
+              title: const Text('گفت‌وگوی ساختمان', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+              subtitle: const Text('پیام‌رسان اختصاصی اعضای همین ساختمان', style: TextStyle(fontSize: 12)),
               trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
               onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
                 builder: (_) => _FeaturePage(
-                  item: const _FeatureItem('رأی‌گیری ساختمان', 'ثبت موضوع و پیگیری رأی‌گیری‌های ساختمان', Icons.how_to_vote_rounded, 'vote'),
+                  item: const _FeatureItem('گفت‌وگوی ساختمان', 'پیام‌رسان اختصاصی اعضای ساختمان', Icons.forum_rounded, 'chat'),
                   building: building,
                 ),
               )),
@@ -4906,26 +4927,34 @@ class _UnitTile extends StatelessWidget {
           borderRadius: BorderRadius.circular(14),
           border: Border.all(color: tileBorder, width: isManagerUnit ? 1.6 : 1),
         ),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [            Icon(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Icon(
               isManagerUnit ? Icons.workspace_premium_rounded : (occupied ? Icons.meeting_room_rounded : Icons.meeting_room_outlined),
-              size: isManagerUnit ? 22 : 19,
+              size: 19,
               color: isManagerUnit ? const Color(0xFF8A5A00) : (occupied ? colors.primary : colors.onSurfaceVariant),
             ),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
                 'واحد ${unit.toString().toPersianDigits()}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
                 style: TextStyle(
                   fontWeight: FontWeight.w900,
-                  fontSize: isManagerUnit ? 14 : 13,
+                  fontSize: 13,
                   color: isManagerUnit ? const Color(0xFF7A5000) : colors.onSurface,
                 ),
               ),
             ),
-            if (isManagerUnit)
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          ]),
+          if (isManagerUnit) ...[
+            const SizedBox(height: 7),
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 decoration: BoxDecoration(
                   color: const Color(0xFFFFC107),
                   borderRadius: BorderRadius.circular(10),
@@ -4934,18 +4963,20 @@ class _UnitTile extends StatelessWidget {
                 child: const Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.workspace_premium_rounded, size: 15, color: Color(0xFF5C3D00)),
+                    Icon(Icons.workspace_premium_rounded, size: 14, color: Color(0xFF5C3D00)),
                     SizedBox(width: 4),
                     Text(
                       'مدیر ساختمان',
-                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: Color(0xFF5C3D00)),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900, color: Color(0xFF5C3D00)),
                     ),
                   ],
                 ),
               ),
-          ]),
-          const SizedBox(height: 6),
-          const SizedBox(height: 5),
+            ),
+          ],
+          const SizedBox(height: 8),
           if (occupied)
             Row(children: [
               CircleAvatar(
@@ -5030,6 +5061,15 @@ class _PeriodicTasksPageState extends State<_PeriodicTasksPage> {
     titleController.dispose();
     if (result == null || !mounted) return;
     setState(() => widget.building.tasks.add(result));
+    final createdAt = result.createdAt;
+    widget.building.chargeNotices.insert(0, _ChargeNotice(
+      id: 'periodic-task-${createdAt.microsecondsSinceEpoch}',
+      title: 'امر دوره‌ای جدید: ${result.title}',
+      message: 'برای ساختمان ${widget.building.name} یک امر دوره‌ای جدید ثبت شد. تاریخ سررسید: ${_formatPersianDateTime(result.dueAt)}',
+      type: 'task',
+      createdAt: createdAt,
+    ));
+    await _publishBuildingNotification(widget.building, widget.building.chargeNotices.first);
     await _persistBuilding(widget.building);
   }
 
@@ -5307,6 +5347,7 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
       createdAt: now,
       topicId: 'wage-${now.microsecondsSinceEpoch}',
     ));
+    await _publishBuildingNotification(b, b.chargeNotices.first);
     await _persistBuilding(b);
     widget.onBuildingChanged(b);
     if (mounted) {
@@ -5907,6 +5948,17 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
     titleController.dispose(); descriptionController.dispose(); daysController.dispose(); financialController.dispose();
     if (result != null && mounted) {
       b.polls.insert(0, result);
+      b.chargeNotices.insert(0, _ChargeNotice(
+        id: 'poll-${result.createdAt.microsecondsSinceEpoch}',
+        title: 'نظرسنجی جدید در ساختمان ${b.name}: ${result.title}',
+        message: result.description.trim().isEmpty
+            ? 'یک نظرسنجی جدید توسط مدیر ساختمان ایجاد شد. برای مشاهده موضوع به بخش نظرسنجی‌های ساختمان مراجعه کنید.'
+            : result.description,
+        type: 'poll',
+        createdAt: result.createdAt,
+        topicId: 'poll-${result.createdAt.microsecondsSinceEpoch}',
+      ));
+      await _publishBuildingNotification(b, b.chargeNotices.first);
       await _persistBuilding(b);
       widget.onBuildingChanged(b);
       setState(() {});
@@ -5925,14 +5977,28 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
       actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف'))],
     ));
     if (mode == null || !mounted) return;
-    final amountController = TextEditingController();
     final formKey = GlobalKey<FormState>();
+    String amountText = '';
     final amount = await showDialog<int>(context: context, builder: (dialogContext) => AlertDialog(
       title: Text(mode == 'manual' ? 'ثبت دستی شارژ ماهانه' : 'پیشنهاد مبلغ برای رأی‌گیری'),
-      content: Form(key: formKey, child: TextFormField(controller: amountController, autofocus: true, keyboardType: TextInputType.number, inputFormatters: [FilteringTextInputFormatter.digitsOnly, ThousandsSeparatorInputFormatter()], decoration: const InputDecoration(labelText: 'مبلغ شارژ ماهانه', suffixText: 'تومان'), validator: (v) { final n = parseTomanAmount(v ?? ''); return n == null || n < 100000 || n > 10000000 ? 'مبلغ باید بین ۱۰۰ هزار تا ۱۰ میلیون تومان باشد.' : null; })),
-      actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف')), FilledButton(onPressed: () { if (formKey.currentState!.validate()) Navigator.pop(dialogContext, parseTomanAmount(amountController.text)); }, child: const Text('ثبت'))],
+      content: Form(key: formKey, child: TextFormField(
+        autofocus: true,
+        keyboardType: TextInputType.number,
+        inputFormatters: [FilteringTextInputFormatter.digitsOnly, ThousandsSeparatorInputFormatter()],
+        onChanged: (value) => amountText = value,
+        decoration: const InputDecoration(labelText: 'مبلغ شارژ ماهانه', suffixText: 'تومان'),
+        validator: (v) {
+          final n = parseTomanAmount(v ?? '');
+          return n == null || n < 100000 || n > 10000000 ? 'مبلغ باید بین ۱۰۰ هزار تا ۱۰ میلیون تومان باشد.' : null;
+        },
+      )),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف')),
+        FilledButton(onPressed: () {
+          if (formKey.currentState!.validate()) Navigator.pop(dialogContext, parseTomanAmount(amountText));
+        }, child: const Text('ثبت')),
+      ],
     ));
-    amountController.dispose();
     if (amount == null) return;
     final now = DateTime.now();
     final topic = _ChargeSettingTopic('تعیین شارژ ${b.name}', mode: mode, amount: amount, createdAt: now);
@@ -5942,6 +6008,7 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
       b.applyDueMonthlyCharges();
       b.chargeSettingTopic = topic;
       b.chargeNotices.add(_ChargeNotice(id: 'manual-charge-${now.microsecondsSinceEpoch}', title: 'ثبت دستی شارژ ساختمان', message: 'مدیر ساختمان ${b.name} مبلغ ${formatTomanAmount(amount)} را به‌صورت دستی به‌عنوان شارژ ماهانه ثبت کرده و از تعیین مبلغ با رأی‌گیری استفاده نکرده است.', type: 'manual'));
+      await _publishBuildingNotification(b, b.chargeNotices.last);
       await _persistBuilding(b);
       widget.onBuildingChanged(b);
       if (mounted) setState(() {});
@@ -5949,6 +6016,7 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
     } else {
       b.chargeSettingTopic = topic;
       b.chargeNotices.add(_ChargeNotice(id: 'vote-charge-${now.microsecondsSinceEpoch}', title: 'رأی‌گیری تعیین شارژ در ساختمان ${b.name}', message: 'مدیر مبلغ ${formatTomanAmount(amount)} را برای شارژ ماهانه پیشنهاد کرده است. برای ثبت رأی، این اعلان را باز کنید.', type: 'vote', topicId: 'charge-${now.microsecondsSinceEpoch}'));
+      await _publishBuildingNotification(b, b.chargeNotices.last);
       await _persistBuilding(b);
       widget.onBuildingChanged(b);
       await _openChargeTopic(b, isManager: true);
@@ -6322,6 +6390,21 @@ Card(
           accent: colors.primary,
         ),
         const SizedBox(height: 9),
+        const SizedBox(height: 9),
+        _dashboardActionCard(
+          context,
+          icon: Icons.forum_rounded,
+          title: 'گفت‌وگوی ساختمان',
+          subtitle: 'گفت‌وگوی گروهی اختصاصی اعضای همین ساختمان',
+          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => _FeaturePage(
+              item: const _FeatureItem('گفت‌وگوی ساختمان', 'پیام‌رسان اختصاصی اعضای ساختمان', Icons.forum_rounded, 'chat'),
+              building: b,
+            ),
+          )),
+          accent: colors.secondary,
+        ),
+        const SizedBox(height: 9),
         _dashboardActionCard(
           context,
           icon: Icons.menu_book_rounded,
@@ -6399,20 +6482,6 @@ Card(
         const SizedBox(height: 18),
         _dashboardSectionTitle(context, 'مشارکت و پیگیری', 'رأی‌گیری‌ها و ارزیابی امور ساختمان'),
         const SizedBox(height: 10),
-        _dashboardActionCard(
-          context,
-          icon: Icons.how_to_vote_rounded,
-          title: 'رأی‌گیری ساختمان',
-          subtitle: 'ثبت و پیگیری رأی‌گیری‌های واقعی ساختمان',
-          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-            builder: (_) => _FeaturePage(
-              item: const _FeatureItem('رأی‌گیری ساختمان', 'ثبت و پیگیری رأی‌گیری‌های واقعی ساختمان', Icons.how_to_vote_rounded, 'vote'),
-              building: b,
-            ),
-          )),
-          accent: colors.primary,
-        ),
-        const SizedBox(height: 9),
         _dashboardActionCard(
           context,
           icon: Icons.fact_check_rounded,
@@ -7169,6 +7238,46 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
   String _buildingFilter = 'all';
   final Set<String> _selected = <String>{};
 
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadRemoteNotifications());
+  }
+
+  Future<void> _loadRemoteNotifications() async {
+    if (!pb.authStore.isValid) return;
+    for (final building in _buildings) {
+      final buildingId = building.recordId;
+      if (buildingId == null || buildingId.isEmpty) continue;
+      try {
+        final result = await pb.collection('notifications').getList(
+          page: 1,
+          perPage: 100,
+          sort: '-created',
+          filter: 'building = "$buildingId"',
+        );
+        for (final record in result.items) {
+          final data = record.data;
+          final id = record.id;
+          if (building.chargeNotices.any((n) => n.remoteId == id || n.id == id)) continue;
+          final notice = _ChargeNotice(
+            id: 'remote-$id',
+            remoteId: id,
+            title: (data['title'] ?? '').toString(),
+            message: (data['message'] ?? '').toString(),
+            type: (data['type'] ?? 'general').toString(),
+            topicId: data['topic_id']?.toString(),
+            createdAt: DateTime.tryParse((data['created'] ?? '').toString()),
+          );
+          building.chargeNotices.add(notice);
+        }
+      } catch (e) {
+        debugPrint('Could not load shared notifications for ${building.name}: $e');
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
   List<_Building> get _buildings {
     final result = <_Building>[];
     for (final b in AppSharedState.instance.buildings.values) {
@@ -7206,7 +7315,9 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
 
   Future<void> _deleteSelected() async {
     final items = _visible.where((e) => _selected.contains(_key(e.building, e.notice))).toList();
-    for (final e in items) { e.notice.deletedByUsers.add(widget.userId); }
+    for (final e in items) {
+      e.notice.deletedByUsers.add(widget.userId);
+    }
     for (final b in items.map((e) => e.building).toSet()) { await _persistBuilding(b); }
     if (mounted) setState(() => _selected.clear());
   }
@@ -7221,6 +7332,7 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
       Row(children: [
         Expanded(child: Text('اعلان‌های ساختمان', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800))),
         Text('${unread.toPersianDigits()} خوانده‌نشده', style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant)),
+        IconButton(tooltip: 'دریافت اعلان‌های جدید', onPressed: _loadRemoteNotifications, icon: const Icon(Icons.refresh_rounded)),
       ]),
       const SizedBox(height: 8),
       Wrap(spacing: 8, runSpacing: 8, children: [
@@ -7288,7 +7400,7 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
         const Card(
           child: Padding(
             padding: EdgeInsets.all(18),
-            child: Center(child: Text('اعلان مالی یا رأی‌گیری برای نمایش وجود ندارد.')),
+            child: Center(child: Text('اعلانی برای نمایش وجود ندارد.')),
           ),
         )
       else
@@ -7321,6 +7433,8 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
                       secondary: Icon(
                         (notice.type == 'vote' || notice.type == 'wage_vote')
                             ? Icons.how_to_vote_rounded
+                            : notice.type == 'poll' ? Icons.poll_rounded
+                            : notice.type == 'task' ? Icons.event_repeat_rounded
                             : Icons.payments_rounded,
                         color: isRead ? colors.onSurfaceVariant : colors.primary,
                       ),
@@ -7347,7 +7461,7 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
                       child: TextButton.icon(
                         onPressed: () async {
                           notice.deletedByUsers.add(widget.userId);
-                          await _persistBuilding(building);
+                                              await _persistBuilding(building);
                           if (mounted) {
                             setState(() => _selected.remove(key));
                           }
@@ -7608,6 +7722,33 @@ class _FeatureHub extends StatelessWidget {
   }
 }
 
+class _ChatMemberProfilePage extends StatelessWidget {
+  const _ChatMemberProfilePage({required this.name, this.phone});
+  final String name;
+  final String? phone;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final initial = name.trim().isEmpty ? 'ع' : name.trim().characters.first;
+    return Scaffold(
+      appBar: AppBar(title: const Text('مشخصات ارسال‌کننده')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const SizedBox(height: 20),
+          Center(child: CircleAvatar(radius: 42, backgroundColor: colors.primaryContainer, child: Text(initial, style: TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: colors.primary)))),
+          const SizedBox(height: 16),
+          Center(child: Text(name.isEmpty ? 'عضو ساختمان' : name, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800))),
+          const SizedBox(height: 24),
+          Card(child: ListTile(leading: const Icon(Icons.person_outline_rounded), title: const Text('نام و نام خانوادگی'), subtitle: Text(name.isEmpty ? 'ثبت نشده' : name))),
+          Card(child: ListTile(leading: const Icon(Icons.phone_outlined), title: const Text('شماره تماس'), subtitle: Text((phone ?? '').isEmpty ? 'ثبت نشده' : phone!))),
+        ],
+      ),
+    );
+  }
+}
+
 class _FeaturePage extends StatefulWidget {
   const _FeaturePage({required this.item, this.building});
   final _FeatureItem item;
@@ -7618,8 +7759,8 @@ class _FeaturePage extends StatefulWidget {
 
 class _MeterReading {
   _MeterReading(this.unitId, this.label, int previous, int current)
-      : previousController = TextEditingController(text: '$previous'),
-        currentController = TextEditingController(text: '$current');
+      : previousController = TextEditingController(text: previous < 0 ? '' : '$previous'),
+        currentController = TextEditingController(text: current < 0 ? '' : '$current');
   final String unitId;
   final String label;
   final TextEditingController previousController;
@@ -7636,6 +7777,9 @@ class _FeaturePageState extends State<_FeaturePage> {
   final Map<String, int> _ratings = {};
   final List<String> _withdrawals = [];
   final List<Map<String, String>> _messages = [];
+  bool _chatLoading = false;
+  bool _chatSending = false;
+  String? _chatError;
   final List<Map<String, String>> _myServiceRequests = [];
   final TextEditingController _chatController = TextEditingController();
   final TextEditingController _billIdController = TextEditingController();
@@ -7646,7 +7790,8 @@ class _FeaturePageState extends State<_FeaturePage> {
   String? _choice;
   String? _selectedServiceSpecialty;
   bool _serviceFeeFlexible = false;
-  bool _checked = false;
+  XFile? _billImage;
+  bool _isUploadingBill = false;
   int _billAmount = 186000;
   final List<String> _criteria = const [
     'شفافیت مالی و ارائه گزارش',
@@ -7707,7 +7852,8 @@ class _FeaturePageState extends State<_FeaturePage> {
           : 'واحد $unitId';
       return _MeterReading(unitId, label, 120 + i * 17, 135 + i * 17);
     });
-    _sharedWaterMeter = _MeterReading('shared-water', 'کنتور آب مشاع', 0, 0);
+    _sharedWaterMeter = _MeterReading('shared-water', 'کنتور آب مشاع', -1, -1);
+    if (widget.item.kind == 'chat') unawaited(_loadChatMessages());
   }
 
   @override
@@ -7719,13 +7865,29 @@ class _FeaturePageState extends State<_FeaturePage> {
     super.dispose();
   }
 
+  Future<void> _pickWaterBillImage() async {
+    try {
+      final image = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 82,
+        maxWidth: 1800,
+      );
+      if (image != null && mounted) {
+        setState(() => _billImage = image);
+      }
+    } catch (e) {
+      _message('انتخاب تصویر با خطا روبه‌رو شد: $e');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final kind = widget.item.kind;
     return Scaffold(
-      appBar: AppBar(title: Text(kind == 'chat'
-          ? 'گفت‌وگوی ساختمان ${widget.building?.name ?? ''}'
-          : widget.item.title)),
+      appBar: AppBar(
+        title: Text(kind == 'chat' ? 'گفت‌وگوی ساختمان ${widget.building?.name ?? ''}' : widget.item.title),
+        actions: kind == 'chat' ? [IconButton(tooltip: 'به‌روزرسانی پیام‌ها', onPressed: _chatLoading ? null : _loadChatMessages, icon: const Icon(Icons.refresh_rounded))] : null,
+      ),
       body: kind == 'chat'
           ? Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
@@ -7845,16 +8007,28 @@ class _FeaturePageState extends State<_FeaturePage> {
                 onSaved: (v) => _values[label] = v?.trim() ?? '',
               ),
             )),
-            if (kind == 'water') CheckboxListTile(
-              value: _checked,
-              contentPadding: EdgeInsets.zero,
-              title: const Text('تصویر قبض را پیوست کرده‌ام'),
-              onChanged: (v) => setState(() => _checked = v ?? false),
-            ),
+            if (kind == 'water') ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _isUploadingBill ? null : _pickWaterBillImage,
+                icon: const Icon(Icons.attach_file_rounded),
+                label: Text(_billImage == null ? 'انتخاب تصویر قبض (اجباری)' : 'تغییر تصویر قبض'),
+              ),
+              if (_billImage != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Row(children: [
+                    const Icon(Icons.image_rounded, color: Colors.green),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(_billImage!.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    IconButton(onPressed: () => setState(() => _billImage = null), icon: const Icon(Icons.close_rounded), tooltip: 'حذف تصویر'),
+                  ]),
+                ),
+            ],
             FilledButton.icon(
-              onPressed: _submit,
+              onPressed: _isUploadingBill ? null : _submit,
               icon: const Icon(Icons.check_circle_outline),
-              label: Text(kind == 'vote' ? 'ثبت پیشنهاد'
+              label: Text(_isUploadingBill ? 'در حال بارگذاری قبض…' : kind == 'vote' ? 'ثبت پیشنهاد'
                   : kind == 'withdraw' ? 'ارسال برای بررسی'
                   : kind == 'water' ? 'محاسبه و ثبت قبض'
                   : kind == 'service' ? 'ارسال درخواست'
@@ -8257,24 +8431,221 @@ class _FeaturePageState extends State<_FeaturePage> {
     );
   }
 
-  Widget _chatInterface(BuildContext context) => Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-    _sectionTitle('گفت‌وگوی ساختمان ${widget.building?.name ?? ''}', detail: 'گفت‌وگوی گروهی و اطلاعیه‌های اعضای این ساختمان', icon: Icons.forum_outlined),
-        Expanded(child: Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerHighest.withOpacity(.35), borderRadius: BorderRadius.circular(18)), child: ListView(children: [
-      for (final message in _messages) _chatBubble(message),
-    ]))),
-    const SizedBox(height: 10), Row(children: [Expanded(child: TextField(controller: _chatController, minLines: 1, maxLines: 4, textInputAction: TextInputAction.send, onSubmitted: (_) => _sendChat(), decoration: InputDecoration(hintText: 'پیام خود را بنویسید…', border: OutlineInputBorder(borderRadius: BorderRadius.circular(18)), contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10)))), const SizedBox(width: 8), IconButton.filled(onPressed: _sendChat, tooltip: 'ارسال پیام', icon: const Icon(Icons.send_rounded))]),
-  ])));
+  Future<void> _loadChatMessages() async {
+    final buildingId = widget.building?.recordId;
+    if (buildingId == null || buildingId.isEmpty || !pb.authStore.isValid) {
+      if (mounted) setState(() => _chatError = 'برای گفت‌وگو، ساختمان باید در PocketBase شناسه معتبر داشته باشد و کاربر وارد شده باشد.');
+      return;
+    }
+    if (mounted) setState(() { _chatLoading = true; _chatError = null; });
+    try {
+      final result = await pb.collection('building_messages').getList(
+        page: 1,
+        perPage: 100,
+        sort: 'created',
+        filter: 'building = "${buildingId.replaceAll('"', '')}"',
+      );
+      final currentUserId = pb.authStore.record?.id ?? '';
+      final loaded = result.items.map((record) {
+        final data = record.data;
+        return <String, String>{
+          'id': record.id,
+          'text': (data['message'] ?? '').toString(),
+          'name': (data['sender_name'] ?? 'عضو ساختمان').toString(),
+          'sender': (data['sender'] ?? '').toString(),
+          'mine': (data['sender'] ?? '').toString() == currentUserId ? 'true' : 'false',
+          'created': (data['created'] ?? '').toString(),
+        };
+      }).where((m) => m['text']!.isNotEmpty).toList();
+      if (mounted) setState(() { _messages..clear()..addAll(loaded); _chatLoading = false; });
+    } catch (e) {
+      if (mounted) setState(() { _chatLoading = false; _chatError = 'بارگذاری پیام‌ها انجام نشد. Collection و دسترسی‌های building_messages را بررسی کنید. $e'; });
+    }
+  }
+
+  Widget _chatInterface(BuildContext context) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(14),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _sectionTitle('گفت‌وگوی ساختمان ${widget.building?.name ?? ''}', detail: 'پیام‌های ذخیره‌شده برای اعضای همین ساختمان', icon: Icons.forum_outlined),
+        if (_chatLoading) const LinearProgressIndicator(),
+        if (_chatError != null) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text(_chatError!, style: TextStyle(color: Theme.of(context).colorScheme.error, fontSize: 12))),
+        Expanded(
+          child: Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerHighest.withOpacity(.35), borderRadius: BorderRadius.circular(18)),
+            child: _messages.isEmpty
+                ? Center(child: Text(_chatLoading ? 'در حال دریافت پیام‌ها…' : 'هنوز پیامی در این ساختمان ثبت نشده است.', textAlign: TextAlign.center))
+                : ListView.builder(
+                    reverse: false,
+                    itemCount: _messages.length,
+                    itemBuilder: (context, index) => _chatBubble(_messages[index]),
+                  ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(children: [
+          IconButton(
+            onPressed: _chatSending ? null : _showEmojiPicker,
+            tooltip: 'افزودن ایموجی',
+            icon: const Icon(Icons.emoji_emotions_outlined),
+          ),
+          Expanded(child: TextField(controller: _chatController, minLines: 1, maxLines: 4, textInputAction: TextInputAction.send, onSubmitted: (_) => _sendChat(), decoration: InputDecoration(hintText: 'پیام خود را بنویسید…', border: OutlineInputBorder(borderRadius: BorderRadius.circular(18)), contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10)))),
+          const SizedBox(width: 8),
+          IconButton.filled(onPressed: _chatSending ? null : _sendChat, tooltip: 'ارسال پیام', icon: _chatSending ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.send_rounded)),
+        ]),
+      ]),
+    ),
+  );
 
   Widget _chatBubble(Map<String, String> message) {
     final mine = message['mine'] == 'true';
     final colors = Theme.of(context).colorScheme;
-    return Align(alignment: mine ? Alignment.centerLeft : Alignment.centerRight, child: Container(margin: const EdgeInsets.symmetric(vertical: 5), padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10), constraints: const BoxConstraints(maxWidth: 285), decoration: BoxDecoration(color: mine ? colors.primaryContainer : colors.surface, borderRadius: BorderRadius.only(topLeft: const Radius.circular(16), topRight: const Radius.circular(16), bottomLeft: Radius.circular(mine ? 4 : 16), bottomRight: Radius.circular(mine ? 16 : 4))), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [if (!mine) Text(message['name'] ?? 'عضو', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: colors.primary)), Text(message['text'] ?? '', style: const TextStyle(height: 1.4)), Text(TimeOfDay.now().format(context), style: TextStyle(fontSize: 10, color: colors.onSurfaceVariant))])));
+    final created = DateTime.tryParse(message['created'] ?? '');
+    final time = created == null ? '' : '${created.hour.toString().padLeft(2, '0')}:${created.minute.toString().padLeft(2, '0')}';
+    final senderName = (message['name'] ?? 'عضو ساختمان').trim();
+    final initial = senderName.isEmpty ? 'ع' : senderName.characters.first;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        mainAxisAlignment: mine ? MainAxisAlignment.end : MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (!mine) ...[
+            InkWell(
+              borderRadius: BorderRadius.circular(24),
+              onTap: () => _openSenderProfile(message),
+              child: CircleAvatar(
+                radius: 21,
+                backgroundColor: colors.primaryContainer,
+                child: Text(initial, style: TextStyle(fontWeight: FontWeight.w800, color: colors.primary)),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+              constraints: const BoxConstraints(maxWidth: 285),
+              decoration: BoxDecoration(
+                color: mine ? colors.primaryContainer : colors.surface,
+                borderRadius: BorderRadius.only(
+                  topLeft: const Radius.circular(16),
+                  topRight: const Radius.circular(16),
+                  bottomLeft: Radius.circular(mine ? 4 : 16),
+                  bottomRight: Radius.circular(mine ? 16 : 4),
+                ),
+              ),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                if (!mine) Text(senderName, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: colors.primary)),
+                Text(message['text'] ?? '', style: const TextStyle(height: 1.4)),
+                if (time.isNotEmpty) Text(time, style: TextStyle(fontSize: 10, color: colors.onSurfaceVariant)),
+              ]),
+            ),
+          ),
+          if (mine) ...[
+            const SizedBox(width: 8),
+            InkWell(
+              borderRadius: BorderRadius.circular(24),
+              onTap: () => _openSenderProfile(message),
+              child: CircleAvatar(
+                radius: 21,
+                backgroundColor: colors.primaryContainer,
+                child: Text(initial, style: TextStyle(fontWeight: FontWeight.w800, color: colors.primary)),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
-  void _sendChat() {
+  Future<void> _openSenderProfile(Map<String, String> message) async {
+    final senderId = (message['sender'] ?? '').trim();
+    final fallbackName = (message['name'] ?? 'عضو ساختمان').trim();
+    if (senderId.isEmpty) {
+      if (mounted) {
+        Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => _ChatMemberProfilePage(name: fallbackName)));
+      }
+      return;
+    }
+    try {
+      final record = await pb.collection('users').getOne(senderId);
+      if (!mounted) return;
+      final data = record.data;
+      final firstName = (data['name'] ?? '').toString().trim();
+      final lastName = (data['last_name'] ?? data['lastname'] ?? '').toString().trim();
+      final fullName = [firstName, lastName].where((v) => v.isNotEmpty).join(' ');
+      final name = fullName.isNotEmpty ? fullName : ((data['full_name'] ?? fallbackName).toString().trim());
+      final phone = (data['phone'] ?? '').toString().trim();
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => _ChatMemberProfilePage(name: name, phone: phone)));
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => _ChatMemberProfilePage(name: fallbackName)));
+    }
+  }
+
+  Future<void> _showEmojiPicker() async {
+    const emojis = ['😀','😃','😄','😁','😆','😅','😂','🤣','😊','🙂','🙃','😉','😍','🥰','😘','😎','🤔','😐','😅','😢','😭','😡','😱','👍','👎','👏','🙏','❤️','🔥','🎉','💯','✅','❌','⭐','🏠','💰','📌','📞','😂','🤣'];
+    final emoji = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+          child: GridView.builder(
+            shrinkWrap: true,
+            itemCount: emojis.length,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, mainAxisSpacing: 4, crossAxisSpacing: 4),
+            itemBuilder: (_, index) => InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => Navigator.pop(sheetContext, emojis[index]),
+              child: Center(child: Text(emojis[index], style: const TextStyle(fontSize: 28))),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (emoji == null || !mounted) return;
+    final value = _chatController.value;
+    final selection = value.selection;
+    final start = selection.isValid ? selection.start : value.text.length;
+    final end = selection.isValid ? selection.end : value.text.length;
+    final text = value.text.replaceRange(start, end, emoji);
+    final cursor = start + emoji.length;
+    _chatController.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: cursor));
+  }
+
+  Future<void> _sendChat() async {
     final text = _chatController.text.trim();
-    if (text.isEmpty) return;
-    setState(() { _messages.add({'text': text, 'mine': 'true', 'name': 'شما'}); _chatController.clear(); });
+    final buildingId = widget.building?.recordId;
+    final user = pb.authStore.record;
+    if (text.isEmpty || _chatSending) return;
+    if (buildingId == null || buildingId.isEmpty || user == null) {
+      _message('ساختمان یا حساب کاربری معتبر نیست.');
+      return;
+    }
+    setState(() { _chatSending = true; _chatError = null; });
+    try {
+      final data = user.data;
+      final fullName = (data['full_name'] ?? '').toString().trim();
+      final fallbackName = [data['name'], data['last_name']]
+          .where((v) => v != null && v.toString().trim().isNotEmpty)
+          .join(' ');
+      final senderName = fullName.isNotEmpty ? fullName : (fallbackName.isNotEmpty ? fallbackName : 'عضو');
+      await pb.collection('building_messages').create(body: {
+        'building': buildingId,
+        'sender': user.id,
+        'sender_name': senderName,
+        'message': text,
+      });
+      _chatController.clear();
+      await _loadChatMessages();
+    } catch (e) {
+      if (mounted) setState(() => _chatError = 'ارسال پیام ناموفق بود. تنظیم Collection و API Rules را بررسی کنید. $e');
+    } finally {
+      if (mounted) setState(() => _chatSending = false);
+    }
   }
 
   Future<void> _submit() async {
@@ -8299,6 +8670,57 @@ class _FeaturePageState extends State<_FeaturePage> {
         _message('ساختمان یا واحدی برای ثبت سهم قبض انتخاب نشده است.');
         return;
       }
+      if ((building.recordId ?? '').isEmpty) {
+        _message('این ساختمان هنوز شناسه معتبر PocketBase ندارد؛ ابتدا اطلاعات ساختمان را همگام‌سازی کن.');
+        return;
+      }
+      if (_billImage == null) {
+        _message('انتخاب تصویر قبض الزامی است.');
+        return;
+      }
+      for (final meter in _meters) {
+        final previousText = _latinDigits(meter.previousController.text.trim());
+        final currentText = _latinDigits(meter.currentController.text.trim());
+        final previous = int.tryParse(previousText);
+        final current = int.tryParse(currentText);
+        if (previous == null || current == null || previous < 0 || current < previous) {
+          _message('قرائت قبلی و فعلی تمام واحدها را وارد کنید؛ قرائت فعلی نباید کمتر از قبلی باشد.');
+          return;
+        }
+      }
+      if (_includeSharedWaterMeter) {
+        final previous = int.tryParse(_latinDigits(_sharedWaterMeter.previousController.text.trim()));
+        final current = int.tryParse(_latinDigits(_sharedWaterMeter.currentController.text.trim()));
+        if (previous == null || current == null || previous < 0 || current < previous) {
+          _message('قرائت قبلی و فعلی کنتور مشاع را کامل و صحیح وارد کنید.');
+          return;
+        }
+      }
+      setState(() => _isUploadingBill = true);
+      try {
+        final imageBytes = await _billImage!.readAsBytes();
+        final readings = <String, dynamic>{
+          for (final meter in _meters)
+            meter.unitId: {'previous': meter.previous, 'current': meter.current, 'usage': meter.usage},
+          if (_includeSharedWaterMeter)
+            'shared-water': {'previous': _sharedWaterMeter.previous, 'current': _sharedWaterMeter.current, 'usage': _sharedWaterMeter.usage},
+        };
+        await pb.collection('water_bills').create(
+          body: {
+            'building': building.recordId ?? '',
+            'bill_id': billId,
+            'amount': amount,
+            'readings': readings,
+            'created_by': pb.authStore.record?.id ?? '',
+          },
+          files: [http.MultipartFile.fromBytes('image', imageBytes, filename: _billImage!.name)],
+        );
+      } catch (e) {
+        if (mounted) setState(() => _isUploadingBill = false);
+        _message('ثبت قبض در سرور انجام نشد. ابتدا Collection به نام water_bills و فیلدهای لازم را در PocketBase بساز. جزئیات: $e');
+        return;
+      }
+      if (mounted) setState(() => _isUploadingBill = false);
       final effectiveUsages = _meters.map((meter) => _effectiveWaterUsage(meter)).toList();
       final usageTotal = effectiveUsages.fold<double>(0, (sum, usage) => sum + usage);
       final shares = <int>[];
@@ -8320,8 +8742,10 @@ class _FeaturePageState extends State<_FeaturePage> {
             .putIfAbsent(_meters[i].unitId, () => <String, int>{})[billId] = shares[i];
       }
       await _persistBuilding(building);
-      setState(() => _billAmount = amount);
-      _message('سهم‌بندی قبض $billId برای ${_meters.length} واحد ثبت شد.');
+      if (mounted) {
+        setState(() => _billAmount = amount);
+        _message('سهم‌بندی قبض $billId برای ${_meters.length} واحد ثبت شد.');
+      }
     } else if (kind == 'withdraw') {
       setState(() => _withdrawals.add('${_values['مبلغ درخواستی (تومان)'] ?? '—'} تومان • ${_values['شماره شبا'] ?? ''}'));
       _message('درخواست برداشت برای بررسی ثبت شد.');
@@ -8335,12 +8759,24 @@ class _FeaturePageState extends State<_FeaturePage> {
         _message('برای ثبت رأی‌گیری، ساختمان و مهلت معتبر حداقل ۳ روز لازم است.');
         return;
       }
-      building.polls.insert(0, _BuildingPoll(
+      final createdPoll = _BuildingPoll(
         title: title,
         description: description,
         deadline: DateTime.now().add(Duration(days: days)),
         financialAmount: financialAmount,
+      );
+      building.polls.insert(0, createdPoll);
+      building.chargeNotices.insert(0, _ChargeNotice(
+        id: 'poll-${createdPoll.createdAt.microsecondsSinceEpoch}',
+        title: 'نظرسنجی جدید در ساختمان ${building.name}: $title',
+        message: description.isEmpty
+            ? 'یک نظرسنجی جدید برای اعضای ساختمان ایجاد شد.'
+            : description,
+        type: 'poll',
+        createdAt: createdPoll.createdAt,
+        topicId: 'poll-${createdPoll.createdAt.microsecondsSinceEpoch}',
       ));
+      await _publishBuildingNotification(building, building.chargeNotices.first);
       await _persistBuilding(building);
       if (mounted) setState(() {});
       _message('رأی‌گیری «$title» برای این ساختمان ثبت شد.');
