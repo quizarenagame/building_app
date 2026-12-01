@@ -20,14 +20,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # نصب Java
+      # نصب Java و فعال‌سازی کش Gradle
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            **/*.gradle
+            **/*.gradle.kts
+            **/gradle-wrapper.properties
 
-      # نصب Flutter
+      # نصب Flutter و فعال‌سازی کش Pub
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -78,15 +83,11 @@ jobs:
           rsvg-convert -w 144 -h 144 icon.svg -o android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
           rsvg-convert -w 192 -h 192 icon.svg -o android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
 
-      # دریافت وابستگی‌ها
-      - name: Install dependencies
-        run: flutter pub get
-
-      # پاک‌سازی پروژه
+      # پاک‌سازی قبل از دریافت وابستگی‌ها
       - name: Clean project
         run: flutter clean
 
-      # دریافت دوباره وابستگی‌ها
+      # دریافت وابستگی‌های Flutter
       - name: Get dependencies
         run: flutter pub get
 
@@ -170,9 +171,30 @@ jobs:
           print("Release keystore configured successfully.")
           PY
 
-      # ساخت APK با کلید اختصاصی
-      - name: Build Release APK
-        run: flutter build apk --release --no-tree-shake-icons
+      # ساخت APK با تلاش مجدد در صورت خطای شبکه
+      - name: Build Release APK (with network retry)
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4; do
+            echo "Build attempt: $attempt of 4"
+
+            if flutter build apk --release --no-tree-shake-icons; then
+              echo "APK build completed successfully."
+              exit 0
+            else
+              status=$?
+              echo "Build failed with exit code: $status"
+
+              if [ "$attempt" -eq 4 ]; then
+                echo "Build failed after 4 attempts."
+                exit "$status"
+              fi
+
+              wait_time=$((attempt * 30))
+              echo "Waiting ${wait_time} seconds before retry..."
+              sleep "$wait_time"
+            fi
+          done
 
       # بررسی وجود APK
       - name: Verify APK
@@ -194,7 +216,6 @@ jobs:
           fi
 
           "$APKSIGNER" verify --verbose --print-certs "$APK"
-
 
       # بررسی مجوزهای نهایی برنامه
       - name: Check Final Android Permissions
