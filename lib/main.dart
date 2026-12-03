@@ -1129,7 +1129,7 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
   'is_ground_floor_pilot': b.isGroundFloorPilot,
   'unit_naming_pattern': b.unitNamingPattern,
   'continue_unit_numbers': b.continueUnitNumbers,
-  'tasks': [for (final task in b.tasks) {'title': task.title, 'dueAt': task.dueAt.toIso8601String(), 'createdAt': task.createdAt.toIso8601String(), 'seenByUsers': task.seenByUsers.toList(), 'deletedByUsers': task.deletedByUsers.toList()}],
+  'tasks': [for (final task in b.tasks) {'title': task.title, 'description': task.description, 'dueAt': task.dueAt.toIso8601String(), 'createdAt': task.createdAt.toIso8601String(), 'seenByUsers': task.seenByUsers.toList(), 'deletedByUsers': task.deletedByUsers.toList(), 'reminderDays': task.reminderDays.toList(), 'sentReminderKeys': task.sentReminderKeys.toList()}],
   'parking_number_by_unit': {for (final e in b.parkingNumberByUnit.entries) e.key: e.value},
   'occupants': {for (final e in b.occupants.entries) e.key: {
     'name': e.value.name, 'role': e.value.role, 'ownership': e.value.ownership,
@@ -1196,7 +1196,28 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
       final dueAt = DateTime.tryParse((taskData['dueAt'] ?? taskData['due_at'] ?? '').toString());
       final createdAt = DateTime.tryParse((taskData['createdAt'] ?? taskData['created_at'] ?? '').toString());
       if (title.isNotEmpty && dueAt != null) {
-        b.tasks.add(_ScheduledTask(title: title, dueAt: dueAt, createdAt: createdAt, seenByUsers: (taskData['seenByUsers'] is List ? (taskData['seenByUsers'] as List).map((e) => e.toString()).toSet() : <String>{}), deletedByUsers: (taskData['deletedByUsers'] is List ? (taskData['deletedByUsers'] as List).map((e) => e.toString()).toSet() : <String>{})));
+        b.tasks.add(_ScheduledTask(
+          title: title,
+          dueAt: DateTime(dueAt.year, dueAt.month, dueAt.day),
+          description: (taskData['description'] ?? '').toString(),
+          createdAt: createdAt,
+          seenByUsers: (taskData['seenByUsers'] is List
+              ? (taskData['seenByUsers'] as List).map((e) => e.toString()).toSet()
+              : <String>{}),
+          deletedByUsers: (taskData['deletedByUsers'] is List
+              ? (taskData['deletedByUsers'] as List).map((e) => e.toString()).toSet()
+              : <String>{}),
+          reminderDays: (taskData['reminderDays'] is List
+              ? (taskData['reminderDays'] as List)
+                  .map((e) => int.tryParse(e.toString()))
+                  .whereType<int>()
+                  .where((e) => const {1, 3, 7, 30}.contains(e))
+                  .toSet()
+              : <int>{}),
+          sentReminderKeys: (taskData['sentReminderKeys'] is List
+              ? (taskData['sentReminderKeys'] as List).map((e) => e.toString()).toSet()
+              : <String>{}),
+        ));
       }
     }
   }
@@ -1885,25 +1906,57 @@ class _ChargeNotice {
 }
 
 class _ScheduledTask {
-  _ScheduledTask({required this.title, required this.dueAt, DateTime? createdAt, Set<String>? seenByUsers, Set<String>? deletedByUsers})
-      : createdAt = createdAt ?? DateTime.now(),
+  _ScheduledTask({
+    required this.title,
+    required this.dueAt,
+    this.description = '',
+    DateTime? createdAt,
+    Set<String>? seenByUsers,
+    Set<String>? deletedByUsers,
+    Set<int>? reminderDays,
+    Set<String>? sentReminderKeys,
+  })  : createdAt = createdAt ?? DateTime.now(),
         seenByUsers = seenByUsers ?? <String>{},
-        deletedByUsers = deletedByUsers ?? <String>{};
+        deletedByUsers = deletedByUsers ?? <String>{},
+        reminderDays = reminderDays ?? <int>{},
+        sentReminderKeys = sentReminderKeys ?? <String>{};
+
   final String title;
+  final String description;
+
+  /// امور دوره‌ای فقط تاریخ دارند؛ ساعت همیشه ۰۰:۰۰ نگهداری می‌شود.
   final DateTime dueAt;
   final DateTime createdAt;
   final Set<String> seenByUsers;
   final Set<String> deletedByUsers;
+
+  /// ۳۰ روز = یک ماه، ۷ روز = یک هفته، ۳ روز و ۱ روز قبل از سررسید.
+  final Set<int> reminderDays;
+
+  /// جلوگیری از ایجاد دوبارهٔ یک اعلان یادآوری.
+  final Set<String> sentReminderKeys;
+
   bool get isDue => !DateTime.now().isBefore(dueAt);
-  bool get isInAnnouncementWindow {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final dueDay = DateTime(dueAt.year, dueAt.month, dueAt.day);
-    final diffDays = dueDay.difference(today).inDays;
-    final thirtyDayStage = diffDays >= 28 && diffDays <= 32;
-    final tenDayStage = diffDays >= 9 && diffDays <= 11;
-    final dueDateStage = diffDays == 0;
-    return thirtyDayStage || tenDayStage || dueDateStage;
+
+  DateTime reminderDateFor(int days) {
+    if (days == 30) {
+      final year = dueAt.month == 1 ? dueAt.year - 1 : dueAt.year;
+      final month = dueAt.month == 1 ? 12 : dueAt.month - 1;
+      final lastDayOfPreviousMonth = DateTime(year, month + 1, 0).day;
+      final day = dueAt.day > lastDayOfPreviousMonth
+          ? lastDayOfPreviousMonth
+          : dueAt.day;
+      return DateTime(year, month, day);
+    }
+    return DateTime(dueAt.year, dueAt.month, dueAt.day)
+        .subtract(Duration(days: days));
+  }
+
+  bool isReminderDueOn(DateTime now, int days) {
+    final target = reminderDateFor(days);
+    return now.year == target.year &&
+        now.month == target.month &&
+        now.day == target.day;
   }
 }
 
@@ -2117,6 +2170,47 @@ class _Building {
   }
 }
 
+Future<void> _processScheduledTaskReminders(_Building building) async {
+  final now = DateTime.now();
+  var changed = false;
+
+  for (final task in building.tasks) {
+    for (final days in task.reminderDays) {
+      if (!task.isReminderDueOn(now, days)) continue;
+
+      final key = '${task.createdAt.microsecondsSinceEpoch}-$days';
+      if (task.sentReminderKeys.contains(key)) continue;
+
+      final label = switch (days) {
+        30 => 'یک ماه',
+        7 => 'یک هفته',
+        3 => 'سه روز',
+        1 => 'یک روز',
+        _ => '$days روز',
+      };
+
+      final notice = _ChargeNotice(
+        id: 'periodic-task-reminder-$key',
+        title: 'یادآوری امر دوره‌ای: ${task.title}',
+        message:
+            'یادآوری: ${label} تا سررسید «${task.title}» باقی مانده است. تاریخ سررسید: ${_formatJalaliDate(task.dueAt)}',
+        type: 'task_reminder',
+        createdAt: now,
+        topicId: 'periodic-task-${task.createdAt.microsecondsSinceEpoch}',
+      );
+
+      task.sentReminderKeys.add(key);
+      building.chargeNotices.insert(0, notice);
+      await _publishBuildingNotification(building, notice);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    await _persistBuilding(building);
+  }
+}
+
 /// ---------------------------------------------------------------------------
 /// داشبورد پس از ورود؛ بسته به نقش، مدیریت ساختمان یا جست‌وجو و انتخاب واحد
 /// ---------------------------------------------------------------------------
@@ -2174,7 +2268,15 @@ class _DashboardPageState extends State<DashboardPage> {
     _refreshSupportReplyNotifications();
     _supportReplyPollTimer = Timer.periodic(
       const Duration(seconds: 60),
-      (_) { _refreshSupportReplyNotifications(); if (!_isManager) unawaited(_restoreResidentMembership()); final b = _joinedBuilding; if (b != null && b.applyDueMonthlyCharges()) unawaited(_persistBuilding(b)); },
+      (_) {
+        _refreshSupportReplyNotifications();
+        if (!_isManager) unawaited(_restoreResidentMembership());
+        final b = _joinedBuilding;
+        if (b != null) {
+          unawaited(_processScheduledTaskReminders(b));
+          if (b.applyDueMonthlyCharges()) unawaited(_persistBuilding(b));
+        }
+      },
     );
     if (_isManager && pb.authStore.isValid) {
       _loadManagerBuildings();
@@ -2773,9 +2875,12 @@ final ownership = type == 'owner'
     final colors = Theme.of(context).colorScheme;
     final isServiceRole = _currentRole == 'خدماتی';
     final currentUserId = pb.authStore.record?.id ?? '';
-    final hasUnreadDueTasks = (_joinedBuilding?.tasks.any((task) =>
-        task.isInAnnouncementWindow && !task.deletedByUsers.contains(currentUserId) && !task.seenByUsers.contains(currentUserId)) ?? false) ||
-        _supportReplyNotifications.any((n) => n['isRead'] != true) || (_joinedBuilding?.chargeNotices.any((n) => !n.deletedByUsers.contains(currentUserId) && !n.seenByUsers.contains(currentUserId)) ?? false);
+    final hasUnreadDueTasks =
+        _supportReplyNotifications.any((n) => n['isRead'] != true) ||
+        (_joinedBuilding?.chargeNotices.any((n) =>
+                !n.deletedByUsers.contains(currentUserId) &&
+                !n.seenByUsers.contains(currentUserId)) ??
+            false);
     Widget noticesIcon(IconData icon) => Stack(clipBehavior: Clip.none, children: [
       Icon(icon, color: selectedTab == 1 ? colors.primary : const Color(0xFF8A9692)),
       if (hasUnreadDueTasks) Positioned(top: -2, right: -3, child: Container(
@@ -3088,7 +3193,9 @@ class _CreateBuildingPageState extends State<_CreateBuildingPage> {
     }
     await _persistBuilding(b);
     widget.onBuildingChanged(b);
-    _toast('ساختمان «${b.name}» با ${floorCount.toPersianDigits()} طبقه ساخته شد. کد: ${b.buildingCode.toPersianDigits()}');
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
     } finally {
       if (mounted) setState(() => _isCreatingBuilding = false);
     }
@@ -5039,63 +5146,342 @@ class _PeriodicTasksPage extends StatefulWidget {
 class _PeriodicTasksPageState extends State<_PeriodicTasksPage> {
   Future<void> _addTask() async {
     final titleController = TextEditingController();
+    final descriptionController = TextEditingController();
     DateTime? dueDate;
+    final selectedReminders = <int>{};
+
     final result = await showDialog<_ScheduledTask>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(builder: (context, setDialogState) => AlertDialog(
-        title: const Text('افزودن امور دوره‌ای'),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          TextField(controller: titleController, autofocus: true, decoration: const InputDecoration(labelText: 'موضوع', hintText: 'مثلاً سرویس آسانسور')),
-          const SizedBox(height: 12),
-          OutlinedButton.icon(onPressed: () async {
-            final selected = await _showJalaliDatePicker(context, dueDate ?? DateTime.now());
-            if (selected != null) setDialogState(() => dueDate = DateTime(selected.year, selected.month, selected.day));
-          }, icon: const Icon(Icons.calendar_month_outlined), label: Text(dueDate == null ? 'انتخاب تاریخ سررسید (شمسی)' : 'سررسید: ${_formatJalaliDate(dueDate!)}')),
-        ]),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('انصراف')),
-          FilledButton(onPressed: () { final title = titleController.text.trim(); if (title.isNotEmpty && dueDate != null) Navigator.pop(dialogContext, _ScheduledTask(title: title, dueAt: dueDate!, createdAt: DateTime.now())); }, child: const Text('ثبت')),
-        ],
-      )),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('افزودن امور دوره‌ای'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: titleController,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: 'موضوع',
+                    hintText: 'مثلاً سرویس آسانسور',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: descriptionController,
+                  minLines: 2,
+                  maxLines: 5,
+                  textDirection: TextDirection.rtl,
+                  decoration: const InputDecoration(
+                    labelText: 'شرح کامل امر (اختیاری)',
+                    hintText: 'جزئیات و توضیحات لازم را وارد کنید',
+                    alignLabelWithHint: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final selected = await _showJalaliDatePicker(
+                      context,
+                      dueDate ?? DateTime.now(),
+                    );
+                    if (selected != null) {
+                      setDialogState(() {
+                        dueDate = DateTime(
+                          selected.year,
+                          selected.month,
+                          selected.day,
+                        );
+                      });
+                    }
+                  },
+                  icon: const Icon(Icons.calendar_month_outlined),
+                  label: Text(
+                    dueDate == null
+                        ? 'انتخاب تاریخ سررسید (شمسی)'
+                        : 'سررسید: ${_formatJalaliDate(dueDate!)}',
+                  ),
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'یادآوری پیش از سررسید',
+                  style: TextStyle(fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 4),
+                for (final option in const <MapEntry<int, String>>[
+                  MapEntry(30, 'یک ماه پیش'),
+                  MapEntry(7, 'یک هفته پیش'),
+                  MapEntry(3, 'سه روز پیش'),
+                  MapEntry(1, 'یک روز پیش'),
+                ])
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: selectedReminders.contains(option.key),
+                    title: Text(option.value),
+                    onChanged: (value) => setDialogState(() {
+                      if (value == true) {
+                        selectedReminders.add(option.key);
+                      } else {
+                        selectedReminders.remove(option.key);
+                      }
+                    }),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('انصراف'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final title = titleController.text.trim();
+                if (title.isNotEmpty && dueDate != null) {
+                  Navigator.pop(
+                    dialogContext,
+                    _ScheduledTask(
+                      title: title,
+                      description: descriptionController.text.trim(),
+                      dueAt: DateTime(
+                        dueDate!.year,
+                        dueDate!.month,
+                        dueDate!.day,
+                      ),
+                      createdAt: DateTime.now(),
+                      reminderDays: selectedReminders,
+                    ),
+                  );
+                }
+              },
+              child: const Text('ثبت'),
+            ),
+          ],
+        ),
+      ),
     );
+
     titleController.dispose();
+    descriptionController.dispose();
     if (result == null || !mounted) return;
+
     setState(() => widget.building.tasks.add(result));
+
     final createdAt = result.createdAt;
-    widget.building.chargeNotices.insert(0, _ChargeNotice(
+    final notice = _ChargeNotice(
       id: 'periodic-task-${createdAt.microsecondsSinceEpoch}',
       title: 'امر دوره‌ای جدید: ${result.title}',
-      message: 'برای ساختمان ${widget.building.name} یک امر دوره‌ای جدید ثبت شد. تاریخ سررسید: ${_formatPersianDateTime(result.dueAt)}',
+      message:
+          'برای ساختمان ${widget.building.name} یک امر دوره‌ای جدید ثبت شد. تاریخ سررسید: ${_formatJalaliDate(result.dueAt)}',
       type: 'task',
       createdAt: createdAt,
-    ));
-    await _publishBuildingNotification(widget.building, widget.building.chargeNotices.first);
+    );
+    widget.building.chargeNotices.insert(0, notice);
+
+    // اعلان ساختمان‌محور است؛ مدیر و تمام اعضای همان ساختمان آن را می‌بینند.
+    await _publishBuildingNotification(widget.building, notice);
     await _persistBuilding(widget.building);
   }
 
   Future<void> _deleteTask(_ScheduledTask task) async {
-    final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-      title: const Text('حذف امر دوره‌ای'), content: Text('«${task.title}» حذف شود؟'),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('انصراف')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف'))],
-    ));
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف امر دوره‌ای'),
+        content: Text('«${task.title}» حذف شود؟'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('حذف'),
+          ),
+        ],
+      ),
+    );
     if (confirmed != true || !mounted) return;
-    setState(() => widget.building.tasks.remove(task));
+
+    final now = DateTime.now();
+    final notice = _ChargeNotice(
+      id:
+          'periodic-task-deleted-${task.createdAt.microsecondsSinceEpoch}-${now.microsecondsSinceEpoch}',
+      title: 'حذف امر دوره‌ای: ${task.title}',
+      message:
+          'امر دوره‌ای «${task.title}» از ساختمان ${widget.building.name} حذف شد.',
+      type: 'task_deleted',
+      createdAt: now,
+    );
+
+    setState(() {
+      widget.building.tasks.remove(task);
+      widget.building.chargeNotices.insert(0, notice);
+    });
+
+    await _publishBuildingNotification(widget.building, notice);
+    await _persistBuilding(widget.building);
+  }
+
+  final Set<_ScheduledTask> _selectedTasks = <_ScheduledTask>{};
+
+  void _showTaskDetails(_ScheduledTask task) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(task.title),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(task.description.trim().isEmpty
+                  ? 'برای این امر توضیحی ثبت نشده است.'
+                  : task.description.trim()),
+              const SizedBox(height: 14),
+              Text('سررسید: ${_formatJalaliDate(task.dueAt)}'),
+              Text('تاریخ تنظیم: ${_formatJalaliDate(task.createdAt)}'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('بستن')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _deleteSelectedTasks() async {
+    final selected = _selectedTasks.toList();
+    if (selected.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف امور انتخاب‌شده'),
+        content: Text('تعداد ${selected.length.toPersianDigits()} امر دوره‌ای حذف شود؟'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('انصراف')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final now = DateTime.now();
+    final notices = <_ChargeNotice>[];
+    setState(() {
+      for (final task in selected) {
+        widget.building.tasks.remove(task);
+        notices.add(_ChargeNotice(
+          id: 'periodic-task-deleted-${task.createdAt.microsecondsSinceEpoch}-${now.microsecondsSinceEpoch}',
+          title: 'حذف امر دوره‌ای: ${task.title}',
+          message: 'امر دوره‌ای «${task.title}» از ساختمان ${widget.building.name} حذف شد.',
+          type: 'task_deleted',
+          createdAt: now,
+        ));
+      }
+      widget.building.chargeNotices.insertAll(0, notices);
+      _selectedTasks.clear();
+    });
+    for (final notice in notices) {
+      await _publishBuildingNotification(widget.building, notice);
+    }
     await _persistBuilding(widget.building);
   }
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('امور دوره‌ای')),
-    body: widget.building.tasks.isEmpty
-      ? const Center(child: Text('هنوز امری ثبت نشده است.'))
-      : ListView(padding: const EdgeInsets.all(16), children: [for (final task in widget.building.tasks.toList()) ListTile(
-          leading: Icon(task.isDue ? Icons.notifications_active_outlined : Icons.event_outlined, color: task.isDue ? Theme.of(context).colorScheme.error : Theme.of(context).colorScheme.primary),
-          title: Text(task.title),
-          subtitle: Text('${task.isDue ? 'سررسید شده' : 'سررسید'}: ${_formatPersianDateTime(task.dueAt)} • ایجاد: ${_formatPersianDateTime(task.createdAt)}'),
-          trailing: IconButton(tooltip: 'حذف امر دوره‌ای', icon: const Icon(Icons.delete_outline), onPressed: () => _deleteTask(task)),
-        )]),
-    floatingActionButton: FloatingActionButton.extended(onPressed: _addTask, icon: const Icon(Icons.add), label: const Text('افزودن امور دوره‌ای')),
-  );
+        appBar: AppBar(
+          title: const Text('امور دوره‌ای'),
+          actions: [
+            if (_selectedTasks.isNotEmpty)
+              IconButton(
+                tooltip: 'حذف موارد انتخاب‌شده',
+                onPressed: _deleteSelectedTasks,
+                icon: const Icon(Icons.delete_sweep_outlined),
+              ),
+          ],
+        ),
+        body: widget.building.tasks.isEmpty
+            ? const Center(child: Text('هنوز امری ثبت نشده است.'))
+            : ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  for (final task in widget.building.tasks.toList())
+                    Card(
+                      margin: const EdgeInsets.only(bottom: 9),
+                      child: Row(
+                        children: [
+                          Checkbox(
+                            value: _selectedTasks.contains(task),
+                            onChanged: (value) => setState(() {
+                              if (value == true) {
+                                _selectedTasks.add(task);
+                              } else {
+                                _selectedTasks.remove(task);
+                              }
+                            }),
+                          ),
+                          Expanded(
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(12),
+                              onTap: () => _showTaskDetails(task),
+                              child: Padding(
+                                padding: const EdgeInsetsDirectional.fromSTEB(12, 12, 4, 12),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      task.isDue
+                                          ? Icons.notifications_active_outlined
+                                          : Icons.event_outlined,
+                                      color: task.isDue
+                                          ? Theme.of(context).colorScheme.error
+                                          : Theme.of(context).colorScheme.primary,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(task.title, style: const TextStyle(fontWeight: FontWeight.w700)),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            '${task.isDue ? 'سررسید شده' : 'سررسید'}: ${_formatJalaliDate(task.dueAt)} • تاریخ تنظیم: ${_formatJalaliDate(task.createdAt)}',
+                                            style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                                          ),
+                                          if (task.description.trim().isNotEmpty)
+                                            Padding(
+                                              padding: const EdgeInsets.only(top: 4),
+                                              child: Text(
+                                                task.description.trim(),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    const Icon(Icons.chevron_left_rounded),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+        floatingActionButton: FloatingActionButton.extended(
+          onPressed: _addTask,
+          icon: const Icon(Icons.add),
+          label: const Text('افزودن امور دوره‌ای'),
+        ),
+      );
 }
 
 int _jalaliDaysInMonth(int year, int month) {
@@ -6365,8 +6751,7 @@ Card(
                 b.fundBalance.toPersianDigits(), 'موجودی صندوق',
                 onTap: () => _showFundBalanceDialog(b)),
               _summaryMetric(context, tileWidth, Icons.payments_rounded,
-                formatTomanAmount(b.managerWage), 'دستمزد مدیر • ثبت با رأی‌گیری',
-                onTap: _showManagerWageDialog),
+                formatTomanAmount(b.managerWage), 'دستمزد مدیر'),
               _summaryMetric(context, tileWidth, Icons.receipt_long_rounded,
                 formatTomanAmount(b.monthlyChargeAmount), 'شارژ ماهانه'),
             ],
@@ -6478,6 +6863,18 @@ Card(
                 ),
             ]),
           ),
+        ),
+        const SizedBox(height: 10),
+        _dashboardActionCard(
+          context,
+          icon: Icons.payments_rounded,
+          title: 'تعیین دستمزد مدیر',
+          subtitle: b.chargeSettingTopic?.mode == 'wage_vote' &&
+                  b.chargeSettingTopic!.isActive
+              ? 'رأی‌گیری دستمزد مدیر در حال انجام است'
+              : 'ثبت مبلغ پیشنهادی و ایجاد رأی‌گیری برای اعضا',
+          onTap: _showManagerWageDialog,
+          accent: colors.tertiary,
         ),
         const SizedBox(height: 18),
         _dashboardSectionTitle(context, 'مشارکت و پیگیری', 'رأی‌گیری‌ها و ارزیابی امور ساختمان'),
@@ -6933,6 +7330,104 @@ class _TicketSupportPageState extends State<_TicketSupportPage> {
   );
 }
 
+
+class _ChatAvatarOption {
+  const _ChatAvatarOption(this.id, this.group, this.label, this.emoji, this.color, this.assetPath);
+  final String id;
+  final String group;
+  final String label;
+  final String emoji;
+  final Color color;
+  final String assetPath;
+}
+
+const List<_ChatAvatarOption> _chatAvatarOptions = [
+  _ChatAvatarOption('woman_1','خانم‌ها','آواتار زن ۱','👩🏻',Color(0xFFF7D7E8),'assets/chat_avatars/woman_1.png'),
+  _ChatAvatarOption('woman_2','خانم‌ها','آواتار زن ۲','👩🏼‍🦰',Color(0xFFFFE0C2),'assets/chat_avatars/woman_2.png'),
+  _ChatAvatarOption('woman_3','خانم‌ها','آواتار زن ۳','👩🏽‍🦱',Color(0xFFE8D9FF),'assets/chat_avatars/woman_3.png'),
+  _ChatAvatarOption('woman_4','خانم‌ها','آواتار زن ۴','👩🏾',Color(0xFFD8E9FF),'assets/chat_avatars/woman_4.png'),
+  _ChatAvatarOption('woman_5','خانم‌ها','آواتار زن ۵','👩🏻‍🦳',Color(0xFFD8F2E6),'assets/chat_avatars/woman_5.png'),
+  _ChatAvatarOption('man_1','آقایان','آواتار مرد ۱','👨🏻',Color(0xFFDCEBFF),'assets/chat_avatars/man_1.png'),
+  _ChatAvatarOption('man_2','آقایان','آواتار مرد ۲','👨🏼‍🦰',Color(0xFFFFE5CB),'assets/chat_avatars/man_2.png'),
+  _ChatAvatarOption('man_3','آقایان','آواتار مرد ۳','👨🏽‍🦱',Color(0xFFE6DFFF),'assets/chat_avatars/man_3.png'),
+  _ChatAvatarOption('man_4','آقایان','آواتار مرد ۴','👨🏾',Color(0xFFD8F0E8),'assets/chat_avatars/man_4.png'),
+  _ChatAvatarOption('man_5','آقایان','آواتار مرد ۵','👨🏻‍🦳',Color(0xFFFFE1E1),'assets/chat_avatars/man_5.png'),
+  _ChatAvatarOption('girl_1','دخترها','آواتار دختر ۱','👧🏻',Color(0xFFFFDDED),'assets/chat_avatars/girl_1.png'),
+  _ChatAvatarOption('girl_2','دخترها','آواتار دختر ۲','👧🏼',Color(0xFFFFE8C9),'assets/chat_avatars/girl_2.png'),
+  _ChatAvatarOption('girl_3','دخترها','آواتار دختر ۳','👧🏽',Color(0xFFE5DCFF),'assets/chat_avatars/girl_3.png'),
+  _ChatAvatarOption('girl_4','دخترها','آواتار دختر ۴','👧🏾',Color(0xFFD9EDFF),'assets/chat_avatars/girl_4.png'),
+  _ChatAvatarOption('girl_5','دخترها','آواتار دختر ۵','👧🏻‍🦰',Color(0xFFE0F4E7),'assets/chat_avatars/girl_5.png'),
+  _ChatAvatarOption('boy_1','پسرها','آواتار پسر ۱','👦🏻',Color(0xFFDCEBFF),'assets/chat_avatars/boy_1.png'),
+  _ChatAvatarOption('boy_2','پسرها','آواتار پسر ۲','👦🏼',Color(0xFFFFE6CC),'assets/chat_avatars/boy_2.png'),
+  _ChatAvatarOption('boy_3','پسرها','آواتار پسر ۳','👦🏽',Color(0xFFE9DFFF),'assets/chat_avatars/boy_3.png'),
+  _ChatAvatarOption('boy_4','پسرها','آواتار پسر ۴','👦🏾',Color(0xFFD9F1E8),'assets/chat_avatars/boy_4.png'),
+  _ChatAvatarOption('boy_5','پسرها','آواتار پسر ۵','👦🏻‍🦰',Color(0xFFFFE1E1),'assets/chat_avatars/boy_5.png'),
+  _ChatAvatarOption('nature_1','گل و طبیعت','گل رز','🌹',Color(0xFFFFE0E8),'assets/chat_avatars/nature_1.png'),
+  _ChatAvatarOption('nature_2','گل و طبیعت','گل آفتابگردان','🌻',Color(0xFFFFF0C9),'assets/chat_avatars/nature_2.png'),
+  _ChatAvatarOption('nature_3','گل و طبیعت','گل لاله','🌷',Color(0xFFFFDFF0),'assets/chat_avatars/nature_3.png'),
+  _ChatAvatarOption('nature_4','گل و طبیعت','درخت سبز','🌳',Color(0xFFDDF2D9),'assets/chat_avatars/nature_4.png'),
+  _ChatAvatarOption('nature_5','گل و طبیعت','کوه و طبیعت','🏞️',Color(0xFFDCEEFF),'assets/chat_avatars/nature_5.png'),
+];
+
+class _ChatAvatarSelectionPage extends StatelessWidget {
+  const _ChatAvatarSelectionPage({required this.selectedId});
+  final String selectedId;
+
+  @override
+  Widget build(BuildContext context) {
+    final groups = <String>['خانم‌ها', 'آقایان', 'دخترها', 'پسرها', 'گل و طبیعت'];
+    return Scaffold(
+      appBar: AppBar(title: const Text('انتخاب آواتار گفتگو')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          for (final group in groups) ...[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10, top: 8),
+              child: Text(group, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+            ),
+            GridView.count(
+              crossAxisCount: 5,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisSpacing: 10,
+              crossAxisSpacing: 10,
+              children: [
+                for (final avatar in _chatAvatarOptions.where((a) => a.group == group))
+                  InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () => Navigator.pop(context, avatar.id),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: avatar.color,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: selectedId == avatar.id ? Theme.of(context).colorScheme.primary : Colors.transparent,
+                          width: 2.5,
+                        ),
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(14),
+                            child: Image.asset(avatar.assetPath, width: 58, height: 58, fit: BoxFit.cover),
+                          ),
+                          if (selectedId == avatar.id)
+                            Icon(Icons.check_circle, size: 15, color: Theme.of(context).colorScheme.primary),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _SettingsPage extends StatefulWidget {
   const _SettingsPage({
     required this.onLogout, required this.onEditAccount, required this.onRoleChange,
@@ -6948,6 +7443,59 @@ class _SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<_SettingsPage> {
+  String _selectedAvatarId = 'woman_1';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSelectedAvatar();
+  }
+
+  Future<void> _loadSelectedAvatar() async {
+    final prefs = await SharedPreferences.getInstance();
+    final phone = widget.phoneNumber.replaceAll(RegExp(r'\D'), '');
+    final saved = prefs.getString('chat_avatar_$phone') ?? 'woman_1';
+    if (mounted) setState(() => _selectedAvatarId = saved);
+  }
+
+  Future<void> _chooseChatAvatar() async {
+    final selected = await Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(
+        builder: (_) => _ChatAvatarSelectionPage(selectedId: _selectedAvatarId),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    final phone = widget.phoneNumber.replaceAll(RegExp(r'\D'), '');
+    await prefs.setString('chat_avatar_$phone', selected);
+    final user = pb.authStore.record;
+    if (user != null) {
+      user.data['chat_avatar'] = selected;
+      pb.authStore.save(pb.authStore.token, user);
+      try {
+        await pb.collection('users').update(user.id, body: {'chat_avatar': selected});
+      } catch (e) {
+        debugPrint('Chat avatar remote sync skipped: $e');
+      }
+    }
+    if (mounted) setState(() => _selectedAvatarId = selected);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text('آواتار گفتگو ذخیره شد.')));
+  }
+
+  Widget _avatarPreview(String id, {double size = 25}) {
+    final avatar = _chatAvatarOptions.firstWhere(
+      (a) => a.id == id,
+      orElse: () => _chatAvatarOptions.first,
+    );
+    return CircleAvatar(
+      radius: size,
+      backgroundColor: avatar.color,
+      backgroundImage: AssetImage(avatar.assetPath),
+    );
+  }
+
   void _showSuccess() {
     final messenger = ScaffoldMessenger.of(context);
     messenger.hideCurrentSnackBar();
@@ -7058,6 +7606,17 @@ void _showColorPicker(BuildContext context) {
                 child: const Icon(Icons.person_rounded, color: Colors.white),
               ),
             ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        Card(
+          child: ListTile(
+            leading: _avatarPreview(_selectedAvatarId),
+            title: const Text('انتخاب آواتار گفتگو', style: TextStyle(fontWeight: FontWeight.bold)),
+            subtitle: const Text('انتخاب از میان ۲۵ آواتار زن، مرد، دختر، پسر و طبیعت'),
+            trailing: const Icon(Icons.chevron_left_rounded),
+            onTap: _chooseChatAvatar,
           ),
         ),
         const SizedBox(height: 12),
@@ -7417,60 +7976,62 @@ class _ChargeNoticesPanelState extends State<_ChargeNoticesPanel> {
               child: Card(
                 key: ValueKey<String>(key),
                 margin: const EdgeInsets.only(bottom: 9),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CheckboxListTile(
-                      value: _selected.contains(key),
-                      onChanged: (v) => setState(() {
-                        if (v == true) {
-                          _selected.add(key);
-                        } else {
-                          _selected.remove(key);
-                        }
-                      }),
-                      controlAffinity: ListTileControlAffinity.leading,
-                      secondary: Icon(
-                        (notice.type == 'vote' || notice.type == 'wage_vote')
-                            ? Icons.how_to_vote_rounded
-                            : notice.type == 'poll' ? Icons.poll_rounded
-                            : notice.type == 'task' ? Icons.event_repeat_rounded
-                            : Icons.payments_rounded,
-                        color: isRead ? colors.onSurfaceVariant : colors.primary,
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 8, end: 12, top: 8, bottom: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Checkbox(
+                        value: _selected.contains(key),
+                        onChanged: (value) => setState(() {
+                          if (value == true) {
+                            _selected.add(key);
+                          } else {
+                            _selected.remove(key);
+                          }
+                        }),
                       ),
-                      title: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => widget.onOpen(building, notice),
-                        child: Text(
-                          notice.title,
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            color: isRead ? colors.onSurfaceVariant : colors.onSurface,
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () => widget.onOpen(building, notice),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(notice.title, style: TextStyle(fontWeight: FontWeight.w700, color: isRead ? colors.onSurfaceVariant : colors.onSurface)),
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        '${building.name} • ${notice.type.startsWith('task') ? _formatJalaliDate(notice.createdAt) : _formatPersianDateTime(notice.createdAt)}\n${notice.message}',
+                                        maxLines: 4,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Icon(
+                                  (notice.type == 'vote' || notice.type == 'wage_vote')
+                                      ? Icons.how_to_vote_rounded
+                                      : (notice.type == 'poll')
+                                          ? Icons.poll_rounded
+                                          : (notice.type == 'task' || notice.type == 'task_reminder' || notice.type == 'task_deleted')
+                                              ? Icons.event_repeat_rounded
+                                              : Icons.payments_rounded,
+                                  color: isRead ? colors.onSurfaceVariant : colors.primary,
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-                      subtitle: Text(
-                        '${building.name} • ${_formatPersianDateTime(notice.createdAt)}\n${notice.message}',
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      isThreeLine: true,
-                    ),
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: TextButton.icon(
-                        onPressed: () async {
-                          notice.deletedByUsers.add(widget.userId);
-                                              await _persistBuilding(building);
-                          if (mounted) {
-                            setState(() => _selected.remove(key));
-                          }
-                        },
-                        icon: const Icon(Icons.delete_outline_rounded, size: 18),
-                        label: const Text('حذف اعلان'),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             );
@@ -7524,9 +8085,6 @@ class _FeatureHub extends StatelessWidget {
         ))),
       ]);
     }
-    final announcementTasks = index == 2
-        ? (building?.tasks.where((task) => task.isInAnnouncementWindow && !task.deletedByUsers.contains(userId)).toList() ?? <_ScheduledTask>[])
-        : <_ScheduledTask>[];
     final items = index == 1
         ? <_FeatureItem>[
             const _FeatureItem('متخصصین', 'لیست افراد خدماتی، تخصص‌ها و شماره تماس', Icons.people_alt_rounded, 'specialists'),
@@ -7569,7 +8127,7 @@ class _FeatureHub extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+            children: <Widget>[
           Text(index == 1 ? 'خدمات' : index == 2 ? 'اطلاعیه‌ها' : 'پرداخت‌ها',
               style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
           const SizedBox(height: 12),
@@ -7602,8 +8160,7 @@ class _FeatureHub extends StatelessWidget {
           ],
           if (index == 2 && (supportReplyNotifications.isNotEmpty ||
               AppSharedState.instance.buildings.values.any((b) =>
-                  b.chargeNotices.any((n) => !n.deletedByUsers.contains(userId)) ||
-                  b.tasks.any((t) => t.isInAnnouncementWindow && !t.deletedByUsers.contains(userId))))) ...[
+                  b.chargeNotices.any((n) => !n.deletedByUsers.contains(userId))))) ...[
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
@@ -7627,9 +8184,6 @@ class _FeatureHub extends StatelessWidget {
                   for (final b in affected) {
                     for (final notice in b.chargeNotices) {
                       notice.deletedByUsers.add(userId);
-                    }
-                    for (final task in b.tasks) {
-                      if (task.isInAnnouncementWindow) task.deletedByUsers.add(userId);
                     }
                     await _persistBuilding(b);
                   }
@@ -7673,52 +8227,40 @@ class _FeatureHub extends StatelessWidget {
             ),
             const SizedBox(height: 16),
           ],
-          if (index == 2) ...[
-            if (announcementTasks.isEmpty && supportReplyNotifications.isEmpty && !AppSharedState.instance.buildings.values.any((b) => b.chargeNotices.any((n) => !n.deletedByUsers.contains(userId))))
-              const Card(child: Padding(padding: EdgeInsets.all(20), child: Center(child: Text('در حال حاضر اعلان خوانده‌نشده‌ای وجود ندارد.')))),
-            ...announcementTasks.map((task) => Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Opacity(
-                opacity: task.seenByUsers.contains(userId) ? .55 : 1,
-                child: Card(child: ListTile(
-                  leading: CircleAvatar(child: Icon(task.isDue ? Icons.notifications_active_outlined : Icons.event_available_outlined, color: task.isDue ? Theme.of(context).colorScheme.error : null)),
-                  title: Text(task.title, style: const TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: Padding(padding: const EdgeInsets.only(top: 6), child: Text('${task.isDue ? 'یادآور فعال — سررسید شده' : 'سررسید'}: ${_formatPersianDateTime(task.dueAt)}\nتاریخ و ساعت ایجاد: ${_formatPersianDateTime(task.createdAt)}')),
-                  isThreeLine: true,
-                  trailing: IconButton(
-                    tooltip: 'حذف اعلان',
-                    icon: const Icon(Icons.delete_outline_rounded),
-                    onPressed: () async {
-                      task.deletedByUsers.add(userId);
-                      final activeBuilding = building;
-                      if (activeBuilding != null) await _persistBuilding(activeBuilding);
-                      if (onRefreshRequested != null) await onRefreshRequested!();
-                    },
+          if (index == 2)
+            for (final item in items)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Card(
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 12,
+                    ),
+                    leading: CircleAvatar(
+                      radius: 25,
+                      child: Icon(item.icon),
+                    ),
+                    title: Text(
+                      item.title,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 5),
+                      child: Text(item.subtitle),
+                    ),
+                    trailing: const Icon(Icons.chevron_left_rounded),
+                    onTap: () => open(item),
                   ),
-                  onTap: () async {
-                    if (!task.seenByUsers.add(userId)) return;
-                    await onTaskSeen?.call(task);
-                  },
-                )),
+                ),
               ),
-            )),
-          ],
-          ...items.map((item) => Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Card(child: ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-              leading: CircleAvatar(radius: 25, child: Icon(item.icon)),
-              title: Text(item.title, style: const TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Padding(padding: const EdgeInsets.only(top: 5), child: Text(item.subtitle)),
-              trailing: const Icon(Icons.chevron_left_rounded),
-              onTap: () => open(item),
-            )),
-          )),
-            ],
-          ),
+        ],
         ),
       ),
-    );
+    ),
+  );
   }
 }
 
@@ -7778,6 +8320,7 @@ class _FeaturePageState extends State<_FeaturePage> {
   final List<String> _withdrawals = [];
   final List<Map<String, String>> _messages = [];
   bool _chatLoading = false;
+  String _myChatAvatarId = 'woman_1';
   bool _chatSending = false;
   String? _chatError;
   final List<Map<String, String>> _myServiceRequests = [];
@@ -7853,7 +8396,10 @@ class _FeaturePageState extends State<_FeaturePage> {
       return _MeterReading(unitId, label, 120 + i * 17, 135 + i * 17);
     });
     _sharedWaterMeter = _MeterReading('shared-water', 'کنتور آب مشاع', -1, -1);
-    if (widget.item.kind == 'chat') unawaited(_loadChatMessages());
+    if (widget.item.kind == 'chat') {
+      unawaited(_loadChatMessages());
+      unawaited(_loadMyChatAvatar());
+    }
   }
 
   @override
@@ -7890,8 +8436,42 @@ class _FeaturePageState extends State<_FeaturePage> {
       ),
       body: kind == 'chat'
           ? Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-              child: _chatInterface(context),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+              child: Column(
+                children: [
+                  Expanded(child: _chatInterface(context)),
+                  if ((pb.authStore.record?.data['role'] ?? '').toString() != 'مدیر' && widget.building != null)
+                    FutureBuilder<String?>(
+                      future: _loadCurrentResidentUnitId(),
+                      builder: (context, snapshot) {
+                        if (snapshot.connectionState == ConnectionState.waiting) {
+                          return const Padding(
+                            padding: EdgeInsets.only(top: 8),
+                            child: LinearProgressIndicator(),
+                          );
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Text(
+                                'نظر سنجی های ساختمان',
+                                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900),
+                              ),
+                              const SizedBox(height: 6),
+                              _ResidentPollsCard(
+                                building: widget.building!,
+                                unitId: snapshot.data,
+                                onChanged: () => setState(() {}),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
             )
           : ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 28), children: [
         if (kind == 'service') _requestForm(kind),
@@ -8431,6 +9011,42 @@ class _FeaturePageState extends State<_FeaturePage> {
     );
   }
 
+  Future<void> _loadMyChatAvatar() async {
+    final prefs = await SharedPreferences.getInstance();
+    final phone = (pb.authStore.record?.data['phone'] ?? '').toString().replaceAll(RegExp(r'\D'), '');
+    final saved = prefs.getString('chat_avatar_$phone') ??
+        (pb.authStore.record?.data['chat_avatar'] ?? 'woman_1').toString();
+    if (mounted) setState(() => _myChatAvatarId = saved);
+  }
+
+  _ChatAvatarOption _avatarForId(String? id) {
+    return _chatAvatarOptions.firstWhere(
+      (avatar) => avatar.id == id,
+      orElse: () => _chatAvatarOptions.first,
+    );
+  }
+
+  Future<String?> _loadCurrentResidentUnitId() async {
+    final buildingId = widget.building?.recordId;
+    final userId = pb.authStore.record?.id;
+    final role = (pb.authStore.record?.data['role'] ?? '').toString();
+    if (buildingId == null || buildingId.isEmpty || userId == null || role == 'مدیر') return null;
+    try {
+      final result = await pb.collection('members').getList(
+        page: 1,
+        perPage: 20,
+        filter: 'user = "$userId" && building = "$buildingId" && status = "active"',
+      );
+      for (final record in result.items) {
+        final unit = (record.data['unit'] ?? '').toString().trim();
+        if (unit.isNotEmpty) return unit;
+      }
+    } catch (e) {
+      debugPrint('Resident poll membership lookup failed: $e');
+    }
+    return null;
+  }
+
   Future<void> _loadChatMessages() async {
     final buildingId = widget.building?.recordId;
     if (buildingId == null || buildingId.isEmpty || !pb.authStore.isValid) {
@@ -8455,8 +9071,27 @@ class _FeaturePageState extends State<_FeaturePage> {
           'sender': (data['sender'] ?? '').toString(),
           'mine': (data['sender'] ?? '').toString() == currentUserId ? 'true' : 'false',
           'created': (data['created'] ?? '').toString(),
+          'avatar': (data['sender_avatar'] ?? '').toString(),
         };
       }).where((m) => m['text']!.isNotEmpty).toList();
+
+      final senderIds = loaded
+          .where((m) => m['sender']!.isNotEmpty && m['avatar']!.isEmpty)
+          .map((m) => m['sender']!)
+          .toSet();
+      for (final senderId in senderIds) {
+        try {
+          final profile = await pb.collection('users').getOne(senderId);
+          final avatarId = (profile.data['chat_avatar'] ?? '').toString();
+          if (avatarId.isNotEmpty) {
+            for (final message in loaded.where((m) => m['sender'] == senderId)) {
+              message['avatar'] = avatarId;
+            }
+          }
+        } catch (_) {
+          // اگر دسترسی به پروفایل عضو وجود نداشت، آواتار پیش‌فرض نمایش داده می‌شود.
+        }
+      }
       if (mounted) setState(() { _messages..clear()..addAll(loaded); _chatLoading = false; });
     } catch (e) {
       if (mounted) setState(() { _chatLoading = false; _chatError = 'بارگذاری پیام‌ها انجام نشد. Collection و دسترسی‌های building_messages را بررسی کنید. $e'; });
@@ -8504,7 +9139,6 @@ class _FeaturePageState extends State<_FeaturePage> {
     final created = DateTime.tryParse(message['created'] ?? '');
     final time = created == null ? '' : '${created.hour.toString().padLeft(2, '0')}:${created.minute.toString().padLeft(2, '0')}';
     final senderName = (message['name'] ?? 'عضو ساختمان').trim();
-    final initial = senderName.isEmpty ? 'ع' : senderName.characters.first;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 5),
       child: Row(
@@ -8517,8 +9151,8 @@ class _FeaturePageState extends State<_FeaturePage> {
               onTap: () => _openSenderProfile(message),
               child: CircleAvatar(
                 radius: 21,
-                backgroundColor: colors.primaryContainer,
-                child: Text(initial, style: TextStyle(fontWeight: FontWeight.w800, color: colors.primary)),
+                backgroundColor: _avatarForId(message['avatar']).color,
+                backgroundImage: AssetImage(_avatarForId(message['avatar']).assetPath),
               ),
             ),
             const SizedBox(width: 8),
@@ -8550,8 +9184,8 @@ class _FeaturePageState extends State<_FeaturePage> {
               onTap: () => _openSenderProfile(message),
               child: CircleAvatar(
                 radius: 21,
-                backgroundColor: colors.primaryContainer,
-                child: Text(initial, style: TextStyle(fontWeight: FontWeight.w800, color: colors.primary)),
+                backgroundColor: _avatarForId(_myChatAvatarId).color,
+                backgroundImage: AssetImage(_avatarForId(_myChatAvatarId).assetPath),
               ),
             ),
           ],
@@ -8586,21 +9220,62 @@ class _FeaturePageState extends State<_FeaturePage> {
   }
 
   Future<void> _showEmojiPicker() async {
-    const emojis = ['😀','😃','😄','😁','😆','😅','😂','🤣','😊','🙂','🙃','😉','😍','🥰','😘','😎','🤔','😐','😅','😢','😭','😡','😱','👍','👎','👏','🙏','❤️','🔥','🎉','💯','✅','❌','⭐','🏠','💰','📌','📞','😂','🤣'];
+    const categories = <String, List<String>>{
+      'شکلک‌ها': ['😀','😃','😄','😁','😆','😅','😂','🤣','🥲','😊','😇','🙂','🙃','😉','😌','😍','🥰','😘','😗','😙','😚','😋','😛','😜','🤪','😝','🤑','🤗','🤭','🫢','🫣','🤫','🤔','🫡','🤐','🤨','😐','😑','😶','🫥','😏','😒','🙄','😬','😮‍💨','🤥','😌','😔','😪','🤤','😴','😷','🤒','🤕','🤢','🤮','🤧','🥵','🥶','🥴','😵','🤯','🤠','🥳','🥸','😎','🤓','🧐','😕','🫤','😟','🙁','☹️','😮','😯','😲','😳','🥺','🥹','😦','😧','😨','😰','😥','😢','😭','😱','😖','😣','😞','😓','😩','😫','🥱','😤','😡','😠','🤬','😈','👿','💀','☠️','💩','🤡','👻','👽','🤖'],
+      'دست و بدن': ['👋','🤚','🖐️','✋','🖖','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','👇','☝️','👍','👎','✊','👊','🤛','🤜','👏','🙌','👐','🤲','🤝','🙏','✍️','💅','🤳','💪','🦾','🫶','🫂'],
+      'قلب و احساس': ['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','🩷','🩵','🩶','💔','❤️‍🔥','❤️‍🩹','💕','💞','💓','💗','💖','💘','💝','💟','❣️','💌','💋','💯','💢','💥','💫','💦','💨','💤'],
+      'طبیعت': ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🐔','🐧','🐦','🦆','🦅','🦉','🦋','🐌','🐞','🐢','🐍','🐬','🐳','🦈','🐙','🌵','🌲','🌳','🌴','🌱','🌿','☘️','🍀','🍁','🍂','🍃','🌷','🌹','🌺','🌸','🌼','🌻','🌞','🌝','🌈','☀️','⛅','🌤️','🌧️','⛈️','❄️','☃️','🔥'],
+      'خوراکی': ['🍏','🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🥑','🍆','🥔','🥕','🌽','🌶️','🥒','🥬','🥦','🧄','🧅','🍞','🥐','🥨','🧀','🥚','🍳','🥞','🧇','🥓','🍔','🍟','🍕','🌭','🥪','🌮','🌯','🥗','🍿','🍩','🍪','🎂','🍰','🧁','🍫','🍬','🍭','☕','🧋','🥤'],
+      'فعالیت': ['⚽','🏀','🏈','⚾','🎾','🏐','🏉','🎱','🏓','🏸','🥊','🥋','⛳','🎯','🎮','🕹️','🎲','🎻','🎸','🎹','🥁','🎤','🎧','🎬','🎨','🎭','🎼','🏆','🥇','🥈','🥉','🎖️','🎉','🎊','🎈','🎁','🪅'],
+      'سفر و مکان': ['🚗','🚕','🚌','🚎','🏎️','🚓','🚑','🚒','🚚','🚜','🛵','🚲','🛴','🚂','✈️','🛫','🛬','🚀','🛸','🚁','🚢','⛵','🏠','🏡','🏢','🏬','🏥','🏫','🏦','🏨','🏖️','🏝️','🏕️','🏔️','🌋','🗽','🕌','⛪','🕋'],
+      'اشیا و نمادها': ['⌚','📱','💻','⌨️','🖥️','🖨️','📷','📸','📹','📞','☎️','📺','📻','🔋','🔌','💡','🔦','🕯️','🧯','💸','💵','💴','💶','💳','🪙','💰','🔑','🔒','🔓','🔔','🔕','📣','📢','📌','📍','✏️','🖊️','📝','📚','📖','📅','📆','🗓️','📈','📉','📊','🗂️','📦','✉️','📩','📤','📥','✅','☑️','❌','❎','⚠️','🚫','♻️','⭐','🌟','✨','⚡','☑️','➕','➖','➗','❓','❗','‼️','⁉️','🔴','🟠','🟡','🟢','🔵','🟣','⚫','⚪','🟤'],
+      'پرچم‌ها': ['🏳️','🏴','🏁','🚩','🏳️‍🌈','🇮🇷','🇩🇪','🇺🇸','🇬🇧','🇫🇷','🇮🇹','🇪🇸','🇹🇷','🇯🇵','🇨🇦','🇦🇪','🇸🇦','🇶🇦','🇦🇺','🇧🇷'],
+    };
+
     final emoji = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
-      builder: (sheetContext) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
-          child: GridView.builder(
-            shrinkWrap: true,
-            itemCount: emojis.length,
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, mainAxisSpacing: 4, crossAxisSpacing: 4),
-            itemBuilder: (_, index) => InkWell(
-              borderRadius: BorderRadius.circular(12),
-              onTap: () => Navigator.pop(sheetContext, emojis[index]),
-              child: Center(child: Text(emojis[index], style: const TextStyle(fontSize: 28))),
+      isScrollControlled: true,
+      builder: (sheetContext) => DefaultTabController(
+        length: categories.length,
+        child: SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(sheetContext).size.height * .68,
+            child: Column(
+              children: [
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Text('انتخاب شکلک', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+                  ),
+                ),
+                TabBar(
+                  isScrollable: true,
+                  tabs: [for (final category in categories.keys) Tab(text: category)],
+                ),
+                Expanded(
+                  child: TabBarView(
+                    children: [
+                      for (final emojis in categories.values)
+                        GridView.builder(
+                          padding: const EdgeInsets.all(12),
+                          itemCount: emojis.length,
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 8,
+                            mainAxisSpacing: 4,
+                            crossAxisSpacing: 4,
+                          ),
+                          itemBuilder: (_, index) => InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => Navigator.pop(sheetContext, emojis[index]),
+                            child: Center(child: Text(emojis[index], style: const TextStyle(fontSize: 26))),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         ),
@@ -8613,7 +9288,10 @@ class _FeaturePageState extends State<_FeaturePage> {
     final end = selection.isValid ? selection.end : value.text.length;
     final text = value.text.replaceRange(start, end, emoji);
     final cursor = start + emoji.length;
-    _chatController.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: cursor));
+    _chatController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: cursor),
+    );
   }
 
   Future<void> _sendChat() async {
@@ -8637,6 +9315,7 @@ class _FeaturePageState extends State<_FeaturePage> {
         'building': buildingId,
         'sender': user.id,
         'sender_name': senderName,
+        'sender_avatar': _myChatAvatarId,
         'message': text,
       });
       _chatController.clear();
