@@ -3,13 +3,19 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/rendering.dart';
 import 'package:pocketbase/pocketbase.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:cross_file/cross_file.dart';
 
 // نقشه پارکینگ ارسالی کاربر؛ به‌صورت داخلی نگهداری می‌شود تا فایل دارایی جداگانه لازم نباشد.
 const String _parkingMapBase64 =
@@ -1143,6 +1149,8 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
   'shared_power_debt': b.sharedPowerDebt,
   'manager_wage': b.managerWage,
   'monthly_charge_amount': b.monthlyChargeAmount,
+  'sms_monthly_charge_enabled': b.smsMonthlyChargeEnabled,
+  'sms_monthly_charge_sent_keys': b.smsMonthlyChargeSentKeys.toList(),
   'financial_debt_by_unit': b.financialDebtByUnitId,
   'monthly_charge_schedule': [for (final entry in b.monthlyChargeSchedule) {'amount': entry.amount, 'effectiveMonth': entry.effectiveMonth}],
   'monthly_charge_applied_months': b.monthlyChargeAppliedMonths.toList(),
@@ -1157,6 +1165,9 @@ Map<String, dynamic> _buildingStructure(_Building b) => <String, dynamic>{
         'deadline': poll.deadline.toIso8601String(),
         'financialAmount': poll.financialAmount,
         'financialDistributionApplied': poll.financialDistributionApplied,
+        'isCharterProposal': poll.isCharterProposal,
+        'isCharterApproved': poll.isCharterApproved,
+        'isFinalized': poll.isFinalized,
         'votesByUnitId': poll.votesByUnitId,
       },
   ],
@@ -1287,6 +1298,10 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
   if (data.containsKey('shared_power_debt')) b.sharedPowerDebt = readInt('shared_power_debt');
   if (data.containsKey('manager_wage')) b.managerWage = readInt('manager_wage');
   if (data.containsKey('monthly_charge_amount')) b.monthlyChargeAmount = readInt('monthly_charge_amount');
+  b.smsMonthlyChargeEnabled = data['sms_monthly_charge_enabled'] == true;
+  b.smsMonthlyChargeSentKeys
+    ..clear()
+    ..addAll(data['sms_monthly_charge_sent_keys'] is List ? (data['sms_monthly_charge_sent_keys'] as List).map((e) => e.toString()) : const <String>[]);
   if (data['financial_debt_by_unit'] is Map) { b.financialDebtByUnitId..clear()..addAll((data['financial_debt_by_unit'] as Map).map((k, v) => MapEntry(k.toString(), int.tryParse(v.toString()) ?? 0))); }
   if (data['charter'] != null) b.charter = data['charter'].toString();
 
@@ -1308,6 +1323,9 @@ void _applyBuildingStructure(_Building b, dynamic raw) {
         financialAmount: int.tryParse((pollData['financialAmount'] ?? 0).toString()) ?? 0,
       );
       poll.financialDistributionApplied = pollData['financialDistributionApplied'] == true;
+      poll.isCharterProposal = pollData['isCharterProposal'] == true;
+      poll.isCharterApproved = pollData['isCharterApproved'] == true;
+      poll.isFinalized = pollData['isFinalized'] == true;
       final rawVotes = pollData['votesByUnitId'];
       if (rawVotes is Map) {
         for (final vote in rawVotes.entries) {
@@ -1775,13 +1793,18 @@ class _BuildingPoll {
   final DateTime deadline;
   final int financialAmount;
   bool financialDistributionApplied = false;
+  bool isCharterProposal = false;
+  bool isCharterApproved = false;
+  bool isFinalized = false;
   final Map<String, String> votesByUnitId = {};
-  bool get isActive => DateTime.now().isBefore(deadline);
+  bool get isActive => !isFinalized && DateTime.now().isBefore(deadline);
   int get agreeCount => votesByUnitId.values.where((v) => v == 'موافقم').length;
   int get disagreeCount => votesByUnitId.values.where((v) => v == 'مخالفم').length;
   int get abstainCount => votesByUnitId.values.where((v) => v == 'ممتنع').length;
   int get totalVotes => votesByUnitId.length;
-  bool get passed => totalVotes > 0 && agreeCount > totalVotes / 2;
+  bool get passed => isCharterProposal
+      ? isCharterApproved
+      : totalVotes > 0 && agreeCount > totalVotes / 2;
   double percentage(int count) => totalVotes == 0 ? 0 : count * 100 / totalVotes;
 }
 
@@ -1968,6 +1991,8 @@ class _Building {
   int initialBalance = 0;
   int fundBalance = 0;
   bool fundBalanceSet = false;
+  bool smsMonthlyChargeEnabled = false;
+  final Set<String> smsMonthlyChargeSentKeys = <String>{};
   int fundReceivable = 0;
   int sharedWaterDebt = 0;
   int sharedPowerDebt = 0;
@@ -2562,95 +2587,131 @@ class _DashboardPageState extends State<DashboardPage> {
   Future<void> _loadManagerBuildings() async {
     final userId = pb.authStore.record?.id;
     if (userId == null || userId.isEmpty) return;
-    // Restore the durable local cache first, so management remains usable offline.
+
+    // ۱) ابتدا کش محلی را یک‌جا بخوان؛ فهرست ساختمان‌ها نباید منتظر سرور بماند.
     try {
       final prefs = await SharedPreferences.getInstance();
-      for (final key in prefs.getKeys().where((k) => k.startsWith('b_floors_'))) {
-        final cached = await _restoreCachedBuilding(key);
+      final cacheKeys = prefs.getKeys().where((k) => k.startsWith('b_floors_')).toList();
+      final cachedBuildings = await Future.wait(cacheKeys.map(_restoreCachedBuilding));
+      for (final cached in cachedBuildings) {
         if (cached != null && cached.createdBy == userId) {
-          AppSharedState.instance.buildings['${AppSharedState.instance._key(cached.name)}|${AppSharedState.instance._key(cached.address)}'] = cached;
+          AppSharedState.instance.buildings[
+            '${AppSharedState.instance._key(cached.name)}|${AppSharedState.instance._key(cached.address)}'
+          ] = cached;
         }
       }
-    } catch (_) {}
+      final cachedManaged = AppSharedState.instance.buildings.values
+          .where((b) => b.createdBy == userId).toList();
+      if (mounted && cachedManaged.isNotEmpty) {
+        setState(() {
+          _joinedBuilding ??= cachedManaged.first;
+          _myFloor = null;
+          _myUnit = null;
+        });
+      }
+    } catch (e) {
+      debugPrint('Manager local building cache load failed: $e');
+    }
+
+    // ۲) فقط اطلاعات اصلی ساختمان‌ها را از سرور بگیر و فوراً در UI نمایش بده.
     try {
       final records = await pb.collection('buildings').getFullList(
         filter: 'created_by = "$userId"', sort: '-created', batch: 200,
       );
       final loaded = <_Building>[];
+      final recordByBuilding = <_Building, RecordModel>{};
+
       for (final record in records) {
         final name = (record.data['name'] ?? '').toString().trim();
         if (name.isEmpty) continue;
         final address = (record.data['address'] ?? '').toString().trim();
         final building = AppSharedState.instance.buildingByName(name, address: address);
         _applyBuildingRecord(building, record);
+        final cached = await _restoreCachedBuilding(_buildingCacheKey(building));
+        if (building.floors.isEmpty && cached != null) {
+          _applyBuildingStructure(building, _buildingStructure(cached));
+        }
+        loaded.add(building);
+        recordByBuilding[building] = record;
+      }
+
+      // ساختمان‌ها قبل از دریافت اعضا در فهرست دیده می‌شوند.
+      if (mounted && loaded.isNotEmpty) {
+        setState(() {
+          _joinedBuilding = loaded.first;
+          _myFloor = null;
+          _myUnit = null;
+        });
+      }
+
+      // ۳) اطلاعات اعضای ساختمان‌ها موازی دریافت می‌شود، نه پشت‌سرهم.
+      await Future.wait(loaded.map((building) async {
+        final record = recordByBuilding[building]!;
         try {
           final memberRecords = await pb.collection('members').getFullList(
-            filter: 'building = \"${record.id}\" && status = \"active\"',
+            filter: 'building = "${record.id}" && status = "active"',
             batch: 200,
           );
-
           building.occupants.clear();
-
           for (final memberRecord in memberRecords) {
             final memberData = memberRecord.data;
             final unitKey = (memberData['unit'] ?? '').toString().trim();
             if (unitKey.isEmpty) continue;
             final firstName = (memberData['first_name'] ?? '').toString().trim();
             final lastName = (memberData['last_name'] ?? '').toString().trim();
-            final name = [firstName, lastName].where((part) => part.isNotEmpty).join(' ');
-final type = (memberData['type'] ?? '').toString().trim();
-
-// تشخیص واحد مدیر از روی شناسه سازنده ساختمان
-final memberUserId = (memberData['user'] ?? '').toString();
-final isBuildingManager =
-    (building.createdBy ?? '').isNotEmpty &&
-    memberUserId == building.createdBy;
-
-final role = isBuildingManager
-    ? 'مدیر'
-    : type == 'owner'
-        ? 'مالک'
-        : type == 'tenant'
-            ? 'مستأجر'
-            : type;
-
-final ownership = type == 'owner'
-    ? 'مالک'
-    : type == 'tenant'
-        ? 'مستأجر'
-        : 'ساکن';
+            final memberName = [firstName, lastName].where((part) => part.isNotEmpty).join(' ');
+            final type = (memberData['type'] ?? '').toString().trim();
+            final memberUserId = (memberData['user'] ?? '').toString();
+            final isBuildingManager = (building.createdBy ?? '').isNotEmpty &&
+                memberUserId == building.createdBy;
+            final role = isBuildingManager
+                ? 'مدیر'
+                : type == 'owner' ? 'مالک' : type == 'tenant' ? 'مستأجر' : type;
+            final ownership = type == 'owner' ? 'مالک' : type == 'tenant' ? 'مستأجر' : 'ساکن';
             building.occupants[unitKey] = _Member(
-              name,
-              role.isEmpty ? 'ساکن' : role,
-              ownership,
+              memberName, role.isEmpty ? 'ساکن' : role, ownership,
               phone: (memberData['phone'] ?? '').toString(),
             );
           }
         } catch (e) {
           debugPrint('Failed to load active members for building ${record.id}: $e');
         }
-        final cache = await _restoreCachedBuilding(_buildingCacheKey(building));
-        if (building.floors.isEmpty && cache != null) _applyBuildingStructure(building, _buildingStructure(cache));
-        building.applyDueMonthlyCharges();
-        await _persistBuilding(building);
-        loaded.add(building);
+      }));
+
+      // ۴) فقط کش محلی را به‌روزرسانی کن؛ هنگام بارگذاری، ساختمان را دوباره روی
+      // سرور update نکن. _persistBuilding در مسیرهای دیگر برای ذخیره واقعی استفاده می‌شود.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        for (final building in loaded) {
+          building.applyDueMonthlyCharges();
+          await prefs.setString(_buildingCacheKey(building), jsonEncode({
+            'name': building.name,
+            'address': building.address,
+            'building_code': building.buildingCode,
+            'province': building.province,
+            'city': building.city,
+            'recordId': building.recordId,
+            'created_by': building.createdBy,
+            'floors_data': _buildingStructure(building),
+          }));
+        }
+      } catch (e) {
+        debugPrint('Manager building cache refresh failed: $e');
       }
+      if (mounted) setState(() {});
+    } catch (e) {
+      debugPrint('Manager buildings server load failed: $e');
+      // در صورت خطای سرور، فهرست کش‌شده همچنان قابل نمایش است.
       if (mounted) {
-        setState(() {
-          if (loaded.isNotEmpty) {
-            _joinedBuilding = loaded.first;
-          } else {
-            _joinedBuilding = null;
-          }
-          _myFloor = null;
-          _myUnit = null;
-        });
-      }
-    } catch (_) {
-      // The locally cached buildings above are still available offline.
-      if (mounted && _joinedBuilding == null) {
-        final userBuildings = AppSharedState.instance.buildings.values.where((b) => b.createdBy == userId).toList();
-        if (userBuildings.isNotEmpty) setState(() => _joinedBuilding = userBuildings.first);
+        final userBuildings = AppSharedState.instance.buildings.values
+            .where((b) => b.createdBy == userId).toList();
+        if (userBuildings.isNotEmpty) {
+          setState(() {
+            _joinedBuilding ??= userBuildings.first;
+            _myFloor = null;
+            _myUnit = null;
+          });
+        }
       }
     }
   }
@@ -2904,6 +2965,7 @@ final ownership = type == 'owner'
               phoneNumber: (pb.authStore.record?.data['phone'] ?? 'نامشخص').toString(),
               role: _currentRole, specialties: _serviceSpecialties,
               onSpecialtiesChanged: _saveServiceSpecialties,
+              building: _joinedBuilding, isManager: _isManager,
             ),
             _ => _ServiceHome(name: widget.name, specialties: _serviceSpecialties, showRequestsOnly: true),
           }
@@ -2924,6 +2986,7 @@ final ownership = type == 'owner'
               phoneNumber: (pb.authStore.record?.data['phone'] ?? 'نامشخص').toString(),
               role: _currentRole, specialties: _serviceSpecialties,
               onSpecialtiesChanged: _saveServiceSpecialties,
+              building: _joinedBuilding, isManager: _isManager,
             ),
             _ => _FeatureHub(index: 1, isManager: _isManager, building: _joinedBuilding),
           };
@@ -4373,20 +4436,152 @@ class _ResidentBuildingDetailPage extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 14),
-          _ResidentPollsCard(building: building, unitId: null, onChanged: () {}),
-          const SizedBox(height: 14),
+          Card(
+            elevation: 1,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            child: ListTile(
+              leading: const Icon(Icons.how_to_vote_rounded, color: Colors.teal),
+              title: const Text('نظرسنجی‌ها', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+              subtitle: const Text('مشاهده موضوعات و ثبت رأی واحد'),
+              trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+              onTap: () {
+                String? unitId;
+                final currentPhone = _cleanMemberPhone(
+                  (pb.authStore.record?.data['phone'] ?? '').toString(),
+                );
+                for (final entry in building.occupants.entries) {
+                  final samePhone = currentPhone.isNotEmpty &&
+                      _cleanMemberPhone(entry.value.phone) == currentPhone;
+                  final sameName = _normalizeSearchText(entry.value.name) ==
+                      _normalizeSearchText(residentName);
+                  if (samePhone || sameName) {
+                    unitId = entry.key;
+                    break;
+                  }
+                }
+                Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => _ResidentPollsPage(building: building, unitId: unitId),
+                ));
+              },
+            ),
+          ),
+          const SizedBox(height: 9),
           Card(child: ListTile(
             leading: const Icon(Icons.menu_book_outlined),
             title: const Text('اساسنامه و قوانین ساختمان', style: TextStyle(fontWeight: FontWeight.bold)),
             trailing: const Icon(Icons.chevron_left_rounded),
-            onTap: () => showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(
-              title: const Text('اساسنامه و قوانین ساختمان'),
-              content: SingleChildScrollView(child: Text(building.charter.trim().isEmpty ? 'برای این ساختمان اساسنامه و قوانینی ثبت نشده است.' : building.charter, style: const TextStyle(height: 1.8))),
-              actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('بستن'))],
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => _ResidentCharterPage(building: building),
             )),
           )),
         ],
       ),
+    );
+  }
+}
+
+class _ResidentPollsPage extends StatelessWidget {
+  const _ResidentPollsPage({required this.building, required this.unitId});
+  final _Building building;
+  final String? unitId;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('نظرسنجی‌ها')),
+    body: ListView(padding: const EdgeInsets.all(16), children: [
+      if (building.polls.isEmpty)
+        const Padding(
+          padding: EdgeInsets.only(top: 36),
+          child: Center(child: Text('در حال حاضر نظرسنجی فعالی ثبت نشده است.')),
+        )
+      else
+        _ResidentPollsCard(building: building, unitId: unitId, onChanged: () {}),
+      if (unitId == null)
+        const Padding(
+          padding: EdgeInsets.only(top: 12),
+          child: Text('برای ثبت رأی، ابتدا باید واحد شما در ساختمان به حساب کاربری‌تان متصل باشد.'),
+        ),
+    ]),
+  );
+}
+
+class _ResidentCharterPage extends StatefulWidget {
+  const _ResidentCharterPage({required this.building});
+  final _Building building;
+  @override
+  State<_ResidentCharterPage> createState() => _ResidentCharterPageState();
+}
+
+class _ResidentCharterPageState extends State<_ResidentCharterPage> {
+  final GlobalKey _charterImageKey = GlobalKey();
+
+  Future<void> _exportCharterImage() async {
+    try {
+      final boundary = _charterImageKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null) return;
+      final image = await boundary.toImage(pixelRatio: 3);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) return;
+      final directory = await getTemporaryDirectory();
+      final file = File('${directory.path}/building_charter.png');
+      await file.writeAsBytes(data.buffer.asUint8List(), flush: true);
+      await Share.shareXFiles([XFile(file.path, mimeType: 'image/png')], text: 'اساسنامه مصوب ${widget.building.name}');
+    } catch (error) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('ساخت تصویر اساسنامه انجام نشد: $error')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final building = widget.building;
+    final charter = building.charter.trim();
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('اساسنامه ساختمان'),
+        actions: [IconButton(
+          tooltip: 'دانلود یا ذخیره تصویر',
+          onPressed: charter.isEmpty ? null : _exportCharterImage,
+          icon: const Icon(Icons.download_rounded),
+        )],
+      ),
+      body: ListView(padding: const EdgeInsets.all(18), children: [
+        RepaintBoundary(key: _charterImageKey, child: Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            border: Border.all(color: const Color(0xFFD8D8D8)),
+            borderRadius: BorderRadius.circular(8),
+            boxShadow: const [BoxShadow(color: Color(0x12000000), blurRadius: 12, offset: Offset(0, 4))],
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Icon(Icons.account_balance_rounded, size: 38, color: Color(0xFF287B68)),
+            const SizedBox(height: 12),
+            Text(building.name, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+            const SizedBox(height: 8),
+            const Text('اساسنامه و قوانین مصوب ساختمان', textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.w700)),
+            const Divider(height: 28),
+            Text(
+              charter.isEmpty ? 'هنوز اساسنامه‌ای به تصویب ساکنان نرسیده است.' : charter,
+              textDirection: TextDirection.rtl,
+              textAlign: TextAlign.justify,
+              style: const TextStyle(height: 2, fontSize: 15, color: Colors.black87),
+            ),
+          ]),
+        )),
+        const SizedBox(height: 12),
+        if (charter.isNotEmpty) ...[
+          const Text('این نسخه، اساسنامه مصوب ساختمان است.', textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: Colors.green)),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            onPressed: _exportCharterImage,
+            icon: const Icon(Icons.download_rounded),
+            label: const Text('دریافت تصویر اساسنامه'),
+          ),
+        ],
+      ]),
     );
   }
 }
@@ -4883,9 +5078,10 @@ class _ResidentPollsCardState extends State<_ResidentPollsCard> {
         if (!poll.isActive) ...[
           const Divider(),
           Text('نتیجه: ${poll.passed ? 'تصویب شد' : 'تصویب نشد'}', style: const TextStyle(fontWeight: FontWeight.bold)),
+          if (poll.isCharterProposal)
+            Text('حد نصاب تصویب: ${((widget.building.totalUnitCount ~/ 2) + 1).toPersianDigits()} رأی مثبت از ${widget.building.totalUnitCount.toPersianDigits()} واحد'),
           Text('موافق: ${poll.agreeCount.toPersianDigits()} (${poll.percentage(poll.agreeCount).toStringAsFixed(1).toPersianDigits()}٪)'),
           Text('مخالف: ${poll.disagreeCount.toPersianDigits()} (${poll.percentage(poll.disagreeCount).toStringAsFixed(1).toPersianDigits()}٪)'),
-          Text('ممتنع: ${poll.abstainCount.toPersianDigits()} (${poll.percentage(poll.abstainCount).toStringAsFixed(1).toPersianDigits()}٪)'),
           if (poll.passed && poll.financialAmount > 0) Text('سهم هر واحد: ${formatTomanAmount(widget.building.totalUnitCount == 0 ? 0 : poll.financialAmount ~/ widget.building.totalUnitCount)}'),
         ],
       ])),
@@ -4894,12 +5090,23 @@ class _ResidentPollsCardState extends State<_ResidentPollsCard> {
         if (previous == null && poll.isActive) ...[
           OutlinedButton(onPressed: () => Navigator.pop(ctx, 'موافقم'), child: const Text('موافقم')),
           OutlinedButton(onPressed: () => Navigator.pop(ctx, 'مخالفم'), child: const Text('مخالفم')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, 'ممتنع'), child: const Text('ممتنع')),
         ],
       ],
     ));
     if (choice != null && poll.isActive && previous == null) {
-      setState(() => poll.votesByUnitId[unitId] = choice);
+      setState(() {
+        poll.votesByUnitId[unitId] = choice;
+        if (poll.isCharterProposal) {
+          final requiredVotes = (widget.building.totalUnitCount ~/ 2) + 1;
+          if (poll.agreeCount >= requiredVotes) {
+            poll.isCharterApproved = true;
+            poll.isFinalized = true;
+            widget.building.charter = poll.description;
+          } else if (poll.disagreeCount >= requiredVotes) {
+            poll.isFinalized = true;
+          }
+        }
+      });
       widget.building.settlePolls();
       await _persistBuilding(widget.building);
       widget.onChanged();
@@ -4913,7 +5120,7 @@ class _ResidentPollsCardState extends State<_ResidentPollsCard> {
     Widget pollTile(_BuildingPoll poll) {
       final mine = widget.unitId != null && poll.votesByUnitId.containsKey(widget.unitId);
       final resultText = poll.isActive
-          ? 'مهلت: ${_formatPersianDateTime(poll.deadline)}${mine ? ' • رأی شما ثبت شد' : ''}'
+          ? 'مهلت: ${_formatPersianDateTime(poll.deadline)}${mine ? ' • رأی شما ثبت شد' : ''}${poll.isCharterProposal ? ' • حد نصاب: ${((widget.building.totalUnitCount ~/ 2) + 1).toPersianDigits()} رأی مثبت' : ''}'
           : 'نتیجه: ${poll.passed ? 'تصویب شد' : 'تصویب نشد'} • ${poll.agreeCount.toPersianDigits()} موافق (${poll.percentage(poll.agreeCount).toStringAsFixed(1).toPersianDigits()}٪) • ${poll.disagreeCount.toPersianDigits()} مخالف (${poll.percentage(poll.disagreeCount).toStringAsFixed(1).toPersianDigits()}٪)';
       return ListTile(contentPadding: EdgeInsets.zero, leading: Icon(poll.isActive ? Icons.poll_outlined : Icons.task_alt_outlined), title: Text(poll.title), subtitle: Text(resultText), trailing: const Icon(Icons.chevron_left), onTap: () => _participate(poll));
     }
@@ -5777,13 +5984,24 @@ class _BuildingDetailPageState extends State<_BuildingDetailPage> {
 
     if (value == null) return;
 
-    b.charter = value;
-    _charterCtrl.text = value;
+    if (value.trim().isEmpty) {
+      _toast('متن اساسنامه نمی‌تواند خالی باشد.');
+      return;
+    }
+    // متن جدید تا زمان کسب اکثریت مطلق واحدها، پیش‌نویس باقی می‌ماند.
+    b.polls.removeWhere((poll) => poll.isCharterProposal && !poll.isCharterApproved);
+    final proposal = _BuildingPoll(
+      title: 'رأی‌گیری تصویب اساسنامه ساختمان',
+      description: value.trim(),
+      deadline: DateTime.now().add(const Duration(days: 30)),
+    )..isCharterProposal = true;
+    b.polls.insert(0, proposal);
+    _charterCtrl.text = value.trim();
     await _persistBuilding(b);
 
     if (mounted) {
       setState(() {});
-      _toast('اساسنامه و قوانین با موفقیت ذخیره شد.');
+      _toast('پیش‌نویس اساسنامه برای رأی‌گیری همه واحدها ارسال شد.');
     }
   }
 
@@ -7375,54 +7593,42 @@ class _ChatAvatarSelectionPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final groups = <String>['خانم‌ها', 'آقایان', 'دخترها', 'پسرها', 'گل و طبیعت'];
     return Scaffold(
       appBar: AppBar(title: const Text('انتخاب آواتار گفتگو')),
-      body: ListView(
+      body: GridView.builder(
         padding: const EdgeInsets.all(16),
-        children: [
-          for (final group in groups) ...[
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10, top: 8),
-              child: Text(group, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-            ),
-            GridView.count(
-              crossAxisCount: 5,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              children: [
-                for (final avatar in _chatAvatarOptions.where((a) => a.group == group))
-                  InkWell(
-                    borderRadius: BorderRadius.circular(18),
-                    onTap: () => Navigator.pop(context, avatar.id),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: avatar.color,
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: selectedId == avatar.id ? Theme.of(context).colorScheme.primary : Colors.transparent,
-                          width: 2.5,
-                        ),
-                      ),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(14),
-                            child: Image.asset(avatar.assetPath, width: 58, height: 58, fit: BoxFit.cover),
-                          ),
-                          if (selectedId == avatar.id)
-                            Icon(Icons.check_circle, size: 15, color: Theme.of(context).colorScheme.primary),
-                        ],
-                      ),
-                    ),
+        itemCount: _chatAvatarOptions.length,
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 5, mainAxisSpacing: 10, crossAxisSpacing: 10,
+        ),
+        itemBuilder: (context, index) {
+          final avatar = _chatAvatarOptions[index];
+          return InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: () => Navigator.pop(context, avatar.id),
+            child: Container(
+              decoration: BoxDecoration(
+                color: avatar.color,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: selectedId == avatar.id ? Theme.of(context).colorScheme.primary : Colors.transparent,
+                  width: 2.5,
+                ),
+              ),
+              child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.asset(
+                    avatar.assetPath, width: 58, height: 58, fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Center(child: Text(avatar.emoji, style: const TextStyle(fontSize: 36))),
                   ),
-              ],
+                ),
+                if (selectedId == avatar.id)
+                  Icon(Icons.check_circle, size: 15, color: Theme.of(context).colorScheme.primary),
+              ]),
             ),
-          ],
-        ],
+          );
+        },
       ),
     );
   }
@@ -7433,11 +7639,14 @@ class _SettingsPage extends StatefulWidget {
     required this.onLogout, required this.onEditAccount, required this.onRoleChange,
     required this.onSubscription, required this.phoneNumber, required this.role,
     required this.specialties, required this.onSpecialtiesChanged,
+    this.building, this.isManager = false,
   });
   final VoidCallback onLogout, onEditAccount, onRoleChange, onSubscription;
   final String phoneNumber, role;
   final List<String> specialties;
   final ValueChanged<List<String>> onSpecialtiesChanged;
+  final _Building? building;
+  final bool isManager;
   @override
   State<_SettingsPage> createState() => _SettingsPageState();
 }
@@ -7492,7 +7701,12 @@ class _SettingsPageState extends State<_SettingsPage> {
     return CircleAvatar(
       radius: size,
       backgroundColor: avatar.color,
-      backgroundImage: AssetImage(avatar.assetPath),
+      child: ClipOval(
+        child: Image.asset(
+          avatar.assetPath, width: size * 2, height: size * 2, fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => Text(avatar.emoji, style: TextStyle(fontSize: size)),
+        ),
+      ),
     );
   }
 
@@ -7614,7 +7828,7 @@ void _showColorPicker(BuildContext context) {
           child: ListTile(
             leading: _avatarPreview(_selectedAvatarId),
             title: const Text('انتخاب آواتار گفتگو', style: TextStyle(fontWeight: FontWeight.bold)),
-            subtitle: const Text('انتخاب از میان ۲۵ آواتار زن، مرد، دختر، پسر و طبیعت'),
+            
             trailing: const Icon(Icons.chevron_left_rounded),
             onTap: _chooseChatAvatar,
           ),
@@ -7707,6 +7921,20 @@ void _showColorPicker(BuildContext context) {
                 trailing: const Icon(Icons.chevron_left_rounded),
                 onTap: widget.onRoleChange,
               ),
+              if (widget.isManager) ListTile(
+                leading: const Icon(Icons.sms_outlined),
+                title: const Text('ارسال پیامک'),
+                subtitle: Text(widget.building == null
+                    ? 'در حال دریافت اطلاعات ساختمان...'
+                    : 'مدیریت پیامک‌های خودکار ساختمان'),
+                trailing: widget.building == null
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.chevron_left_rounded),
+                enabled: widget.building != null,
+                onTap: widget.building == null ? null : () => Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => _SmsSettingsPage(building: widget.building!),
+                )),
+              ),
               ListTile(
                 leading: const Icon(Icons.support_agent_outlined),
                 title: const Text('تیکت‌های پشتیبانی'),
@@ -7727,6 +7955,78 @@ void _showColorPicker(BuildContext context) {
 } // <--- بستن کلاس _SettingsPageState (این خط حتماً لازم است تا خطای 4572 رفع شود)
 
 // شروع کلاس بعدی در بالاترین سطح:
+class _SmsSettingsPage extends StatefulWidget {
+  const _SmsSettingsPage({required this.building});
+  final _Building building;
+
+  @override
+  State<_SmsSettingsPage> createState() => _SmsSettingsPageState();
+}
+
+class _SmsSettingsPageState extends State<_SmsSettingsPage> {
+  bool _saving = false;
+
+  Future<void> _setMonthlyChargeSms(bool enabled) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    final previous = widget.building.smsMonthlyChargeEnabled;
+    widget.building.smsMonthlyChargeEnabled = enabled;
+    try {
+      await _persistBuilding(widget.building);
+      final buildingId = widget.building.recordId;
+      if (buildingId == null || buildingId.isEmpty || !pb.authStore.isValid) {
+        throw StateError('ساختمان به حساب سرور متصل نیست؛ تنظیمات فقط محلی ذخیره می‌شد.');
+      }
+      final savedRecord = await pb.collection('buildings').getOne(buildingId);
+      final savedStructure = savedRecord.data['floors_data'];
+      final savedEnabled = savedStructure is Map && savedStructure['sms_monthly_charge_enabled'] == true;
+      if (savedEnabled != enabled) {
+        throw StateError('سرور تنظیمات پیامک را تأیید نکرد.');
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(enabled ? 'یادآوری پیامکی شارژ ماهانه فعال شد.' : 'یادآوری پیامکی شارژ ماهانه غیرفعال شد.'),
+      ));
+    } catch (e) {
+      widget.building.smsMonthlyChargeEnabled = previous;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('ذخیره تنظیمات انجام نشد: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final building = widget.building;
+    return Scaffold(
+      appBar: AppBar(title: const Text('ارسال پیامک')),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('ساختمان ${building.name}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+            const SizedBox(height: 8),
+            const Text('رویدادهایی را که می‌خواهید برای اعضای همین ساختمان پیامک ارسال شود فعال کنید.'),
+          ],
+        ))),
+        const SizedBox(height: 12),
+        Card(child: SwitchListTile.adaptive(
+          value: building.smsMonthlyChargeEnabled,
+          onChanged: _saving ? null : _setMonthlyChargeSms,
+          title: const Text('شارژ ماهانه'),
+          subtitle: const Text('پس از ثبت بدهی شارژ هر ماه، مبلغ بدهی هر واحد برای اعضای آن واحد پیامک می‌شود.'),
+          secondary: const Icon(Icons.calendar_month_outlined),
+        )),
+        if (_saving) const Padding(padding: EdgeInsets.all(12), child: Center(child: CircularProgressIndicator())),
+        const SizedBox(height: 8),
+        const Text('پیامک‌ها با قالب تأییدشده نجوا با شناسه ۱۳۱۰ ارسال می‌شوند. هر عضو پیامک مربوط به واحد خودش را دریافت می‌کند.', style: TextStyle(fontSize: 12, color: Colors.grey)),
+      ]),
+    );
+  }
+}
+
 class _SpecialtySelectionPage extends StatefulWidget {
   const _SpecialtySelectionPage({required this.initial});
   final List<String> initial;
@@ -8335,7 +8635,7 @@ class _FeaturePageState extends State<_FeaturePage> {
   bool _serviceFeeFlexible = false;
   XFile? _billImage;
   bool _isUploadingBill = false;
-  int _billAmount = 186000;
+  int _billAmount = 0;
   final List<String> _criteria = const [
     'شفافیت مالی و ارائه گزارش',
     'پاسخ‌گویی به درخواست ساکنان',
@@ -8393,7 +8693,7 @@ class _FeaturePageState extends State<_FeaturePage> {
       final label = parts.length == 2
           ? 'طبقه ${parts[0]} — واحد ${parts[1]}'
           : 'واحد $unitId';
-      return _MeterReading(unitId, label, 120 + i * 17, 135 + i * 17);
+      return _MeterReading(unitId, label, -1, -1);
     });
     _sharedWaterMeter = _MeterReading('shared-water', 'کنتور آب مشاع', -1, -1);
     if (widget.item.kind == 'chat') {
@@ -8576,7 +8876,10 @@ class _FeaturePageState extends State<_FeaturePage> {
                 controller: label == 'شناسه قبض' ? _billIdController : null,
                 keyboardType: label.contains('مبلغ') || label.contains('هزینه') || label.contains('روز')
                     ? TextInputType.number : TextInputType.text,
-                textDirection: label == 'شناسه قبض' ? TextDirection.ltr : TextDirection.rtl,
+                inputFormatters: kind == 'water' && label == 'مبلغ کل قبض (تومان)'
+                    ? <TextInputFormatter>[FilteringTextInputFormatter.allow(RegExp(r'[0-9۰-۹٠-٩,٬]')), ThousandsSeparatorInputFormatter()]
+                    : null,
+                textDirection: label == 'شناسه قبض' || (kind == 'water' && label == 'مبلغ کل قبض (تومان)') ? TextDirection.ltr : TextDirection.rtl,
                 maxLines: label.contains('شرح') || label.contains('توضیحات') ? 3 : 1,
                 decoration: InputDecoration(
                   labelText: label,
@@ -9152,7 +9455,10 @@ class _FeaturePageState extends State<_FeaturePage> {
               child: CircleAvatar(
                 radius: 21,
                 backgroundColor: _avatarForId(message['avatar']).color,
-                backgroundImage: AssetImage(_avatarForId(message['avatar']).assetPath),
+                child: ClipOval(child: Image.asset(
+                  _avatarForId(message['avatar']).assetPath, width: 42, height: 42, fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => Text(_avatarForId(message['avatar']).emoji, style: const TextStyle(fontSize: 22)),
+                )),
               ),
             ),
             const SizedBox(width: 8),
@@ -9185,7 +9491,10 @@ class _FeaturePageState extends State<_FeaturePage> {
               child: CircleAvatar(
                 radius: 21,
                 backgroundColor: _avatarForId(_myChatAvatarId).color,
-                backgroundImage: AssetImage(_avatarForId(_myChatAvatarId).assetPath),
+                child: ClipOval(child: Image.asset(
+                  _avatarForId(_myChatAvatarId).assetPath, width: 42, height: 42, fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => Text(_avatarForId(_myChatAvatarId).emoji, style: const TextStyle(fontSize: 22)),
+                )),
               ),
             ),
           ],
@@ -9396,7 +9705,12 @@ class _FeaturePageState extends State<_FeaturePage> {
         );
       } catch (e) {
         if (mounted) setState(() => _isUploadingBill = false);
-        _message('ثبت قبض در سرور انجام نشد. ابتدا Collection به نام water_bills و فیلدهای لازم را در PocketBase بساز. جزئیات: $e');
+        final details = e.toString();
+        if (details.contains('Failed to fetch') || details.contains('ClientException') || details.contains('SocketException')) {
+          _message('ارتباط با سرور برقرار نشد و قبض ثبت نشد. آدرس https://api.pgem.ir را بررسی کنید؛ سرور PocketBase باید در دسترس باشد و درخواست از دامنه برنامه را بپذیرد. اینترنت، وضعیت سرور و تنظیمات CORS/Proxy را بررسی کنید. جزئیات: $details');
+        } else {
+          _message('ثبت قبض در PocketBase ناموفق بود. نام Collection و فیلدهای water_bills و مجوزهای API Rules را بررسی کنید. جزئیات: $details');
+        }
         return;
       }
       if (mounted) setState(() => _isUploadingBill = false);
@@ -9420,10 +9734,21 @@ class _FeaturePageState extends State<_FeaturePage> {
         building.waterDebtByUnitAndBill
             .putIfAbsent(_meters[i].unitId, () => <String, int>{})[billId] = shares[i];
       }
+      final billCreatedAt = DateTime.now();
+      final billNotice = _ChargeNotice(
+        id: 'water-bill-${billCreatedAt.microsecondsSinceEpoch}',
+        title: 'قبض آب جدید برای ساختمان ${building.name}',
+        message: 'قبض آب با شناسه $billId به مبلغ ${formatTomanAmount(amount)} تومان ثبت شد. سهم‌بندی مصرف واحدها انجام شده است.',
+        type: 'water_bill',
+        createdAt: billCreatedAt,
+        topicId: 'water-bill-$billId',
+      );
+      building.chargeNotices.insert(0, billNotice);
       await _persistBuilding(building);
+      await _publishBuildingNotification(building, billNotice);
       if (mounted) {
         setState(() => _billAmount = amount);
-        _message('سهم‌بندی قبض $billId برای ${_meters.length} واحد ثبت شد.');
+        _message('سهم‌بندی قبض $billId برای ${_meters.length} واحد ثبت شد و اعلان آن برای اعضای ساختمان ارسال شد.');
       }
     } else if (kind == 'withdraw') {
       setState(() => _withdrawals.add('${_values['مبلغ درخواستی (تومان)'] ?? '—'} تومان • ${_values['شماره شبا'] ?? ''}'));
