@@ -372,7 +372,11 @@ class _LoginFlowState extends State<LoginFlow> {
     final prefs = await SharedPreferences.getInstance();
     final savedProvince = prefs.getString('pref_prov_$phone');
     final savedCity = prefs.getString('pref_city_$phone');
-    final savedPassword = prefs.getString('pref_password_$phone');
+
+    // رمز عبور نباید به‌صورت متن ساده روی دستگاه ذخیره شود.
+    // نسخه‌های قدیمی برنامه ممکن است آن را ذخیره کرده باشند؛ حذفش می‌کنیم.
+    await prefs.remove('pref_password_$phone');
+
     var changed = false;
     final record = pb.authStore.record;
     final recordProvince = (record?.data['province'] ?? '').toString().trim();
@@ -385,9 +389,6 @@ class _LoginFlowState extends State<LoginFlow> {
     final city = validCity ? cityCandidate : (_iranProvinceCities.any((entry) => entry.key == province && entry.value.contains((savedCity ?? '').trim())) ? savedCity!.trim() : '');
     if (province.isNotEmpty && _selectedProvince != province) { _selectedProvince = province; changed = true; }
     if (city.isNotEmpty && _selectedCity != city) { _selectedCity = city; changed = true; }
-    if (_passwordController.text.trim().isEmpty && (savedPassword ?? '').isNotEmpty) {
-      _passwordController.text = savedPassword!;
-    }
     if (changed && mounted) setState(() {});
   }
 
@@ -590,11 +591,11 @@ void _goBack() {
   final province = _selectedProvince ?? '';
   final city = _selectedCity ?? '';
   final newPassword = _passwordController.text.trim();
+
+  // اطلاعات پروفایل؛ شماره تلفن و نقش از این درخواست حذف شده‌اند.
   final accountUpdates = <String, dynamic>{
-    'phone': phone,
     'name': name,
     'last_name': lastName,
-    'role': role,
     'ownership': ownership,
     'building_name': buildingName,
     'province': province,
@@ -603,62 +604,89 @@ void _goBack() {
   };
 
   try {
-    // ارسال اطلاعات حساب به اندپوینت سروری که ساختیم
-    final response = await pb.send<Map<String, dynamic>>(
+    // مرحله اول: ذخیره اطلاعات پروفایل حساب احراز هویت‌شده
+    final profileResponse = await pb.send<Map<String, dynamic>>(
       '/api/update-profile',
       method: 'POST',
       body: accountUpdates,
     );
 
-    if (response['success'] == true) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('pref_prov_$phone', province);
-      await prefs.setString('pref_city_$phone', city);
-      if (newPassword.isNotEmpty) await prefs.setString('pref_password_$phone', newPassword);
-      // The server is the source of truth. Persist its refreshed auth record locally as
-      // well, so the restored session uses the edited profile after an app restart.
-      final currentToken = pb.authStore.token;
-      final currentRecord = pb.authStore.record;
-      if (currentToken.isNotEmpty && currentRecord != null) {
-        final returnedRecord = response['record'];
-        final updatedRecord = returnedRecord is Map
-            ? RecordModel.fromJson(Map<String, dynamic>.from(returnedRecord))
-            : currentRecord;
-        // Preserve edited profile fields in the local auth record even when the
-        // server returns a refreshed record without all of these fields.
-        final safeAccountUpdates = Map<String, dynamic>.from(accountUpdates)..remove('password');
-        updatedRecord.data.addAll(safeAccountUpdates);
-        pb.authStore.save(currentToken, updatedRecord);
-      }
-
-      if (!mounted) return;
-      if (_fromDashboard) {
-        // ویرایش حساب از داخل داشبورد: همان صفحه باز بماند.
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(
-            content: Text('تغییرات با موفقیت ذخیره شد'),
-            backgroundColor: Colors.green,
-            behavior: SnackBarBehavior.floating,
-            duration: Duration(seconds: 2),
-          ));
-      } else {
-        // ثبت‌نام اولیه: پس از ذخیره، کاربر مستقیماً به انتخاب نقش برود.
-        _timer?.cancel();
-        setState(() => _step = _LoginStep.success);
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(
-            content: Text('حساب کاربری با موفقیت ایجاد شد؛ نقش خود را انتخاب کنید.'),
-            backgroundColor: Colors.green,
-            behavior: SnackBarBehavior.floating,
-          ));
-      }
-    } else {
+    if (profileResponse['success'] != true) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(response['error'] ?? 'خطا در ذخیره پروفایل')),
+        SnackBar(
+          content: Text(
+            profileResponse['error']?.toString() ??
+                'خطا در ذخیره اطلاعات پروفایل',
+          ),
+        ),
       );
+      return;
+    }
+
+    // مرحله دوم: ثبت نقش از مسیر مستقل و احراز هویت‌شده
+    final roleResponse = await pb.send<Map<String, dynamic>>(
+      '/api/change-role',
+      method: 'POST',
+      body: {'role': role},
+    );
+
+    if (roleResponse['success'] != true) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            roleResponse['error']?.toString() ??
+                'اطلاعات پروفایل ذخیره شد، اما ثبت نقش انجام نشد.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('pref_prov_$phone', province);
+    await prefs.setString('pref_city_$phone', city);
+    // پاک‌سازی رمزهای ذخیره‌شده توسط نسخه‌های قدیمی برنامه
+    await prefs.remove('pref_password_$phone');
+
+    // سرور مرجع اصلی اطلاعات حساب است؛ رکورد تازه را در نشست محلی ذخیره می‌کنیم.
+    final currentToken = pb.authStore.token;
+    final currentRecord = pb.authStore.record;
+    if (currentToken.isNotEmpty && currentRecord != null) {
+      final returnedRecord = roleResponse['record'] ?? profileResponse['record'];
+      final updatedRecord = returnedRecord is Map
+          ? RecordModel.fromJson(Map<String, dynamic>.from(returnedRecord))
+          : currentRecord;
+
+      final safeAccountUpdates = Map<String, dynamic>.from(accountUpdates)
+        ..remove('password');
+      updatedRecord.data.addAll(safeAccountUpdates);
+      updatedRecord.data['role'] = role;
+      pb.authStore.save(currentToken, updatedRecord);
+    }
+
+    if (!mounted) return;
+    if (_fromDashboard) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(
+          content: Text('تغییرات با موفقیت ذخیره شد'),
+          backgroundColor: Colors.green,
+          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 2),
+        ));
+    } else {
+      // ثبت‌نام اولیه: پس از ذخیره حساب، کاربر به مرحله بعد می‌رود.
+      _timer?.cancel();
+      setState(() => _step = _LoginStep.success);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(
+          content: Text('حساب کاربری با موفقیت ایجاد شد؛ نقش خود را انتخاب کنید.'),
+          backgroundColor: Colors.green,
+          behavior: SnackBarBehavior.floating,
+        ));
     }
   } catch (err) {
     if (!mounted) return;
@@ -2732,7 +2760,6 @@ class _DashboardPageState extends State<DashboardPage> {
       return;
     }
     final previousRole = _currentRole;
-    final data = Map<String, dynamic>.from(record.data);
     final token = pb.authStore.token;
     setState(() {
       _isChangingRole = true;
@@ -2752,15 +2779,22 @@ class _DashboardPageState extends State<DashboardPage> {
     _toast('نقش شما به «$newRole» تغییر کرد.');
     () async {
       try {
-        final response = await pb.send<Map<String, dynamic>>('/api/update-profile', method: 'POST', body: {
-          'phone': (data['phone'] ?? '').toString(), 'name': (data['name'] ?? '').toString(),
-          'last_name': (data['last_name'] ?? data['lastname'] ?? '').toString(), 'role': newRole,
-          'ownership': (data['ownership'] ?? widget.ownership).toString(),
-          'building_name': (data['building_name'] ?? widget.buildingName).toString(),
-          'province': (data['province'] ?? '').toString(), 'city': (data['city'] ?? '').toString(),
-        });
-        if (response['success'] != true || response['record'] is! Map) throw Exception((response['error'] ?? 'به‌روزرسانی نقش انجام نشد.').toString());
-        pb.authStore.save(token, RecordModel.fromJson(Map<String, dynamic>.from(response['record'] as Map)));
+        final response = await pb.send<Map<String, dynamic>>(
+          '/api/change-role',
+          method: 'POST',
+          body: {'role': newRole},
+        );
+        if (response['success'] != true || response['record'] is! Map) {
+          throw Exception(
+            (response['error'] ?? 'به‌روزرسانی نقش انجام نشد.').toString(),
+          );
+        }
+        pb.authStore.save(
+          token,
+          RecordModel.fromJson(
+            Map<String, dynamic>.from(response['record'] as Map),
+          ),
+        );
       } catch (err) {
         pb.authStore.save(token, RecordModel.fromJson({...record.toJson(), 'role': previousRole}));
         if (mounted) {
