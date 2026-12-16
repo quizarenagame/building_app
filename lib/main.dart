@@ -11808,7 +11808,30 @@ class _SmsSettingsPageState extends State<_SmsSettingsPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _browser.setMethodCallHandler(_handleNativeBrowserCall);
+    _checkInitialPaymentReturn();
     _loadWallet();
+  }
+
+  Future<void> _handleNativeBrowserCall(MethodCall call) async {
+    if (call.method == 'paymentReturned') {
+      _waitingForPayment = false;
+      await _loadWallet();
+    }
+  }
+
+  Future<void> _checkInitialPaymentReturn() async {
+    try {
+      final returned = await _browser.invokeMethod<bool>(
+        'consumeInitialPaymentReturn',
+      );
+      if (returned == true && mounted) {
+        _waitingForPayment = false;
+        await _loadWallet();
+      }
+    } catch (_) {
+      // Older installed native builds may not expose this method yet.
+    }
   }
 
   @override
@@ -11996,12 +12019,12 @@ if (!isValidPaymentUrl) {
 }
 
 
+      // Set this before opening the external browser so a fast return is not missed.
+      _waitingForPayment = true;
       await _browser.invokeMethod<bool>(
         'openUrl',
         {'url': paymentUrl},
       );
-
-      _waitingForPayment = true;
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -12013,6 +12036,7 @@ if (!isValidPaymentUrl) {
         );
       }
     } catch (e) {
+      _waitingForPayment = false;
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('خطا در شروع پرداخت: $e')),
