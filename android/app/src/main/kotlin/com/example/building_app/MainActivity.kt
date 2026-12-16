@@ -23,9 +23,26 @@ class MainActivity : FlutterActivity() {
                 "openUrl" -> {
                     val url = call.argument<String>("url")
 
-                    if (url == null ||
-                        !(url.startsWith("https://www.zarinpal.com/") ||
-                          url.startsWith("https://zarinpal.com/"))) {
+                    val uri = try {
+                        if (url.isNullOrBlank()) null else Uri.parse(url)
+                    } catch (e: Exception) {
+                        null
+                    }
+
+                    val authority = uri?.getQueryParameter("authority")
+
+                    val isValid =
+                        uri != null &&
+                        uri.scheme == "https" &&
+                        uri.host == "pgem.ir" &&
+                        uri.port == -1 &&
+                        uri.userInfo == null &&
+                        uri.path == "/sms-wallet-payment" &&
+                        uri.fragment.isNullOrEmpty() &&
+                        authority != null &&
+                        Regex("^[A-Za-z0-9_-]{1,128}$").matches(authority)
+
+                    if (!isValid) {
                         result.error(
                             "INVALID_URL",
                             "Payment URL is invalid",
@@ -37,7 +54,7 @@ class MainActivity : FlutterActivity() {
                     try {
                         val intent = Intent(
                             Intent.ACTION_VIEW,
-                            Uri.parse(url)
+                            uri
                         )
                         startActivity(intent)
                         result.success(true)
