@@ -11970,13 +11970,31 @@ class _SmsSettingsPageState extends State<_SmsSettingsPage>
         throw Exception(data['error'] ?? 'ایجاد درخواست پرداخت ناموفق بود.');
       }
 
-      final paymentUrl = data['payment_url'].toString();
 
-      if (!paymentUrl.startsWith(
-        'https://www.zarinpal.com/pg/StartPay/',
-      )) {
-        throw Exception('لینک پرداخت معتبر نیست.');
-      }
+final paymentUrl = data['payment_url'];
+
+if (paymentUrl is! String) {
+  throw Exception('لینک پرداخت معتبر نیست.');
+}
+
+final paymentUri = Uri.tryParse(paymentUrl);
+final authority = paymentUri?.queryParameters['authority'];
+
+final isValidPaymentUrl =
+    paymentUri != null &&
+    paymentUri.scheme == 'https' &&
+    paymentUri.host == 'pgem.ir' &&
+    !paymentUri.hasPort &&
+    paymentUri.userInfo.isEmpty &&
+    paymentUri.path == '/sms-wallet-payment' &&
+    paymentUri.fragment.isEmpty &&
+    authority != null &&
+    RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(authority);
+
+if (!isValidPaymentUrl) {
+  throw Exception('لینک پرداخت معتبر نیست.');
+}
+
 
       await _browser.invokeMethod<bool>(
         'openUrl',
