@@ -5782,34 +5782,47 @@ class _ManagerHomeState extends State<_ManagerHome> {
     );
     if (confirmed != true || !mounted) return;
 
-    var serverDeleted = building.recordId == null || building.recordId!.isEmpty;
-    if (building.recordId != null && building.recordId!.isNotEmpty) {
-      try {
-        await pb.collection('buildings').delete(building.recordId!);
-        serverDeleted = true;
-      } catch (_) {
-        // Remove from this device even when offline; server deletion can be retried later.
-      }
+    // A local-only building cannot be safely deleted from the server because
+    // there is no PocketBase record ID to target. Keep the local data intact.
+    final recordId = (building.recordId ?? '').trim();
+    if (recordId.isEmpty) {
+      _toast(
+          'شناسه ساختمان در سرور موجود نیست؛ برای جلوگیری از حذف ناقص، اطلاعات پاک نشد.',
+          error: true);
+      return;
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_buildingCacheKey(building));
+    if (!pb.authStore.isValid) {
+      _toast('نشست کاربری معتبر نیست؛ ابتدا دوباره وارد حساب شوید.',
+          error: true);
+      return;
+    }
+
+    // Delete remotely first. Do not touch the local cache unless PocketBase
+    // confirms the deletion successfully.
+    try {
+      await pb.collection('buildings').delete(recordId);
+    } catch (e) {
+      if (!mounted) return;
+      _toast('حذف ساختمان از سرور انجام نشد؛ اطلاعات این دستگاه حفظ شد. خطا: $e',
+          error: true);
+      return;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_buildingCacheKey(building));
+    } catch (e) {
+      // The server record is already deleted. Continue removing the in-memory
+      // copy and report that the local cache may need refreshing.
+      debugPrint('Building cache cleanup failed after server deletion: $e');
+    }
+
     AppSharedState.instance.buildings.removeWhere((key, value) =>
         identical(value, building) ||
-        (building.recordId?.isNotEmpty == true &&
-            value.recordId == building.recordId) ||
-        (value.name.trim().toLowerCase() ==
-                building.name.trim().toLowerCase() &&
-            value.address.trim().toLowerCase() ==
-                building.address.trim().toLowerCase()));
+        (value.recordId?.isNotEmpty == true && value.recordId == recordId));
     if (!mounted) return;
     setState(() {});
-    if (serverDeleted) {
-      _toast('ساختمان «${building.name}» حذف شد.');
-    } else {
-      _toast(
-          'ساختمان از این دستگاه حذف شد؛ حذف از سرور به‌دلیل قطع اتصال انجام نشد.',
-          error: true);
-    }
+    _toast('ساختمان «${building.name}» از سرور و این دستگاه حذف شد.');
   }
 
   Widget _myBuildingsSection(BuildContext context) {
@@ -11310,55 +11323,55 @@ class _ChatAvatarOption {
 
 const List<_ChatAvatarOption> _chatAvatarOptions = [
   _ChatAvatarOption('woman_1', 'خانم‌ها', 'آواتار زن ۱', '👩🏻',
-      Color(0xFFF7D7E8), 'assets/chat_avatars/woman_1.png'),
+      Color(0xFFF7D7E8), 'assets/icon/chat_avatars/woman_1.png'),
   _ChatAvatarOption('woman_2', 'خانم‌ها', 'آواتار زن ۲', '👩🏼‍🦰',
-      Color(0xFFFFE0C2), 'assets/chat_avatars/woman_2.png'),
+      Color(0xFFFFE0C2), 'assets/icon/chat_avatars/woman_2.png'),
   _ChatAvatarOption('woman_3', 'خانم‌ها', 'آواتار زن ۳', '👩🏽‍🦱',
-      Color(0xFFE8D9FF), 'assets/chat_avatars/woman_3.png'),
+      Color(0xFFE8D9FF), 'assets/icon/chat_avatars/woman_3.png'),
   _ChatAvatarOption('woman_4', 'خانم‌ها', 'آواتار زن ۴', '👩🏾',
-      Color(0xFFD8E9FF), 'assets/chat_avatars/woman_4.png'),
+      Color(0xFFD8E9FF), 'assets/icon/chat_avatars/woman_4.png'),
   _ChatAvatarOption('woman_5', 'خانم‌ها', 'آواتار زن ۵', '👩🏻‍🦳',
-      Color(0xFFD8F2E6), 'assets/chat_avatars/woman_5.png'),
+      Color(0xFFD8F2E6), 'assets/icon/chat_avatars/woman_5.png'),
   _ChatAvatarOption('man_1', 'آقایان', 'آواتار مرد ۱', '👨🏻',
-      Color(0xFFDCEBFF), 'assets/chat_avatars/man_1.png'),
+      Color(0xFFDCEBFF), 'assets/icon/chat_avatars/man_1.png'),
   _ChatAvatarOption('man_2', 'آقایان', 'آواتار مرد ۲', '👨🏼‍🦰',
-      Color(0xFFFFE5CB), 'assets/chat_avatars/man_2.png'),
+      Color(0xFFFFE5CB), 'assets/icon/chat_avatars/man_2.png'),
   _ChatAvatarOption('man_3', 'آقایان', 'آواتار مرد ۳', '👨🏽‍🦱',
-      Color(0xFFE6DFFF), 'assets/chat_avatars/man_3.png'),
+      Color(0xFFE6DFFF), 'assets/icon/chat_avatars/man_3.png'),
   _ChatAvatarOption('man_4', 'آقایان', 'آواتار مرد ۴', '👨🏾',
-      Color(0xFFD8F0E8), 'assets/chat_avatars/man_4.png'),
+      Color(0xFFD8F0E8), 'assets/icon/chat_avatars/man_4.png'),
   _ChatAvatarOption('man_5', 'آقایان', 'آواتار مرد ۵', '👨🏻‍🦳',
-      Color(0xFFFFE1E1), 'assets/chat_avatars/man_5.png'),
+      Color(0xFFFFE1E1), 'assets/icon/chat_avatars/man_5.png'),
   _ChatAvatarOption('girl_1', 'دخترها', 'آواتار دختر ۱', '👧🏻',
-      Color(0xFFFFDDED), 'assets/chat_avatars/girl_1.png'),
+      Color(0xFFFFDDED), 'assets/icon/chat_avatars/girl_1.png'),
   _ChatAvatarOption('girl_2', 'دخترها', 'آواتار دختر ۲', '👧🏼',
-      Color(0xFFFFE8C9), 'assets/chat_avatars/girl_2.png'),
+      Color(0xFFFFE8C9), 'assets/icon/chat_avatars/girl_2.png'),
   _ChatAvatarOption('girl_3', 'دخترها', 'آواتار دختر ۳', '👧🏽',
-      Color(0xFFE5DCFF), 'assets/chat_avatars/girl_3.png'),
+      Color(0xFFE5DCFF), 'assets/icon/chat_avatars/girl_3.png'),
   _ChatAvatarOption('girl_4', 'دخترها', 'آواتار دختر ۴', '👧🏾',
-      Color(0xFFD9EDFF), 'assets/chat_avatars/girl_4.png'),
+      Color(0xFFD9EDFF), 'assets/icon/chat_avatars/girl_4.png'),
   _ChatAvatarOption('girl_5', 'دخترها', 'آواتار دختر ۵', '👧🏻‍🦰',
-      Color(0xFFE0F4E7), 'assets/chat_avatars/girl_5.png'),
+      Color(0xFFE0F4E7), 'assets/icon/chat_avatars/girl_5.png'),
   _ChatAvatarOption('boy_1', 'پسرها', 'آواتار پسر ۱', '👦🏻', Color(0xFFDCEBFF),
-      'assets/chat_avatars/boy_1.png'),
+      'assets/icon/chat_avatars/boy_1.png'),
   _ChatAvatarOption('boy_2', 'پسرها', 'آواتار پسر ۲', '👦🏼', Color(0xFFFFE6CC),
-      'assets/chat_avatars/boy_2.png'),
+      'assets/icon/chat_avatars/boy_2.png'),
   _ChatAvatarOption('boy_3', 'پسرها', 'آواتار پسر ۳', '👦🏽', Color(0xFFE9DFFF),
-      'assets/chat_avatars/boy_3.png'),
+      'assets/icon/chat_avatars/boy_3.png'),
   _ChatAvatarOption('boy_4', 'پسرها', 'آواتار پسر ۴', '👦🏾', Color(0xFFD9F1E8),
-      'assets/chat_avatars/boy_4.png'),
+      'assets/icon/chat_avatars/boy_4.png'),
   _ChatAvatarOption('boy_5', 'پسرها', 'آواتار پسر ۵', '👦🏻‍🦰',
-      Color(0xFFFFE1E1), 'assets/chat_avatars/boy_5.png'),
+      Color(0xFFFFE1E1), 'assets/icon/chat_avatars/boy_5.png'),
   _ChatAvatarOption('nature_1', 'گل و طبیعت', 'گل رز', '🌹', Color(0xFFFFE0E8),
-      'assets/chat_avatars/nature_1.png'),
+      'assets/icon/chat_avatars/nature_1.png'),
   _ChatAvatarOption('nature_2', 'گل و طبیعت', 'گل آفتابگردان', '🌻',
-      Color(0xFFFFF0C9), 'assets/chat_avatars/nature_2.png'),
+      Color(0xFFFFF0C9), 'assets/icon/chat_avatars/nature_2.png'),
   _ChatAvatarOption('nature_3', 'گل و طبیعت', 'گل لاله', '🌷',
-      Color(0xFFFFDFF0), 'assets/chat_avatars/nature_3.png'),
+      Color(0xFFFFDFF0), 'assets/icon/chat_avatars/nature_3.png'),
   _ChatAvatarOption('nature_4', 'گل و طبیعت', 'درخت سبز', '🌳',
-      Color(0xFFDDF2D9), 'assets/chat_avatars/nature_4.png'),
+      Color(0xFFDDF2D9), 'assets/icon/chat_avatars/nature_4.png'),
   _ChatAvatarOption('nature_5', 'گل و طبیعت', 'کوه و طبیعت', '🏞️',
-      Color(0xFFDCEEFF), 'assets/chat_avatars/nature_5.png'),
+      Color(0xFFDCEEFF), 'assets/icon/chat_avatars/nature_5.png'),
 ];
 
 class _ChatAvatarSelectionPage extends StatelessWidget {
