@@ -1,8 +1,7 @@
-
 name: building_app
 description: A Persian RTL building management starter app.
 publish_to: 'none'
-version: 1.0.1+3
+version: 1.0.2+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -11,18 +10,16 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-
   flutter_colorpicker: ^1.1.0
   pocketbase: ^0.23.0
   shared_preferences: ^2.2.2
   image_picker: ^1.1.2
   http: ^1.2.2
-
-  # ذخیره فایل موقت اساسنامه
   path_provider: ^2.1.5
-
-  # اشتراک‌گذاری تصویر اساسنامه
   share_plus: ^10.1.4
+  cross_file: ^0.3.4+2
+  file_picker: ^8.0.7
+
 
 dev_dependencies:
   flutter_test:
