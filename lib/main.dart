@@ -16,6 +16,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:cross_file/cross_file.dart';
+import 'package:file_picker/file_picker.dart';
 
 // نقشه پارکینگ ارسالی کاربر؛ به‌صورت داخلی نگهداری می‌شود تا فایل دارایی جداگانه لازم نباشد.
 const String _parkingMapBase64 =
@@ -5765,64 +5766,73 @@ class _ManagerHomeState extends State<_ManagerHome> {
       );
 
   Future<void> _deleteManagedBuilding(_Building building) async {
-    final confirmed = await showDialog<bool>(
+    final recordId = (building.recordId ?? '').trim();
+    if (recordId.isEmpty || !pb.authStore.isValid) {
+      _toast('شناسه ساختمان یا نشست کاربری معتبر نیست.', error: true);
+      return;
+    }
+
+    final firstConfirm = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('حذف ساختمان'),
-        content: const Text('آیا از حذف این ساختمان اطمینان دارید؟'),
+        title: const Text('پشتیبان‌گیری پیش از حذف'),
+        content: Text(
+          'پیش از حذف «${building.name}»، برنامه یک فایل پشتیبان کامل از اطلاعات ساختمان و فایل‌های تصویری آن تهیه می‌کند. پس از ذخیره فایل و تأیید شما، درخواست حذف به سرور ارسال می‌شود.\n\n'
+          'حساب کاربران، کیف پول پیامکی و تیکت‌های پشتیبانی حذف نخواهند شد.',
+        ),
         actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('انصراف')),
-          FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('حذف')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('انصراف')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('ادامه و تهیه پشتیبان')),
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (firstConfirm != true || !mounted) return;
 
-    // A local-only building cannot be safely deleted from the server because
-    // there is no PocketBase record ID to target. Keep the local data intact.
-    final recordId = (building.recordId ?? '').trim();
-    if (recordId.isEmpty) {
-      _toast(
-          'شناسه ساختمان در سرور موجود نیست؛ برای جلوگیری از حذف ناقص، اطلاعات پاک نشد.',
-          error: true);
-      return;
-    }
-    if (!pb.authStore.isValid) {
-      _toast('نشست کاربری معتبر نیست؛ ابتدا دوباره وارد حساب شوید.',
-          error: true);
-      return;
-    }
-
-    // Delete remotely first. Do not touch the local cache unless PocketBase
-    // confirms the deletion successfully.
     try {
-      await pb.collection('buildings').delete(recordId);
+      final backup = await _createPgemBuildingBackup(building);
+      await Share.shareXFiles(
+        [XFile(backup.path, mimeType: 'application/json')],
+        text: 'پشتیبان کامل ساختمان ${building.name}',
+      );
+      if (!mounted) return;
+      final saved = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('تأیید ذخیره پشتیبان'),
+          content: const Text('آیا فایل پشتیبان را در محل امنی مانند حافظه گوشی یا فضای ابری ذخیره کردی؟ تا زمانی که تأیید نکنی، ساختمان حذف نمی‌شود.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('خیر، فعلاً حذف نکن')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('بله، ذخیره شد')),
+          ],
+        ),
+      );
+      if (saved != true || !mounted) return;
+
+      final result = await pb.send<Map<String, dynamic>>(
+        '/api/buildings/delete',
+        method: 'POST',
+        body: {'buildingId': recordId},
+      );
+      if (result['success'] != true) {
+        throw StateError((result['error'] ?? 'سرور حذف ساختمان را تأیید نکرد.').toString());
+      }
+
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_buildingCacheKey(building));
+      } catch (e) {
+        debugPrint('Building cache cleanup failed: $e');
+      }
+      AppSharedState.instance.buildings.removeWhere((key, value) =>
+          identical(value, building) || value.recordId == recordId);
+      if (!mounted) return;
+      setState(() {});
+      _toast('پشتیبان تهیه شد و ساختمان «${building.name}» حذف شد.');
     } catch (e) {
       if (!mounted) return;
-      _toast('حذف ساختمان از سرور انجام نشد؛ اطلاعات این دستگاه حفظ شد. خطا: $e',
-          error: true);
-      return;
+      _toast('عملیات حذف انجام نشد؛ اطلاعات ساختمان حفظ شده‌اند. خطا: $e', error: true);
     }
-
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_buildingCacheKey(building));
-    } catch (e) {
-      // The server record is already deleted. Continue removing the in-memory
-      // copy and report that the local cache may need refreshing.
-      debugPrint('Building cache cleanup failed after server deletion: $e');
-    }
-
-    AppSharedState.instance.buildings.removeWhere((key, value) =>
-        identical(value, building) ||
-        (value.recordId?.isNotEmpty == true && value.recordId == recordId));
-    if (!mounted) return;
-    setState(() {});
-    _toast('ساختمان «${building.name}» از سرور و این دستگاه حذف شد.');
   }
 
   Widget _myBuildingsSection(BuildContext context) {
@@ -11747,6 +11757,18 @@ class _SettingsPageState extends State<_SettingsPage> {
                 trailing: const Icon(Icons.chevron_left_rounded),
                 onTap: widget.onRoleChange,
               ),
+              ListTile(
+                leading: const Icon(Icons.backup_outlined),
+                title: const Text(
+                  'پشتیبان‌گیری داده‌ها',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                subtitle: const Text('دریافت فایل پشتیبان از ساختمان‌هایی که عضو آن‌ها هستید'),
+                trailing: const Icon(Icons.chevron_left_rounded),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                  builder: (_) => const _BuildingBackupPage(),
+                )),
+              ),
               if (widget.isManager)
                 ListTile(
                   leading: const Icon(Icons.sms_outlined),
@@ -11789,6 +11811,272 @@ class _SettingsPageState extends State<_SettingsPage> {
 } // <--- بستن کلاس _SettingsPageState (این خط حتماً لازم است تا خطای 4572 رفع شود)
 
 // شروع کلاس بعدی در بالاترین سطح:
+/// خروجی مستقل و قابل بازیابی ساختمان؛ فایل‌های تصویری درون JSON به Base64 ذخیره می‌شوند.
+Future<File> _createPgemBuildingBackup(_Building building) async {
+  final buildingId = (building.recordId ?? '').trim();
+  if (buildingId.isEmpty || !pb.authStore.isValid) {
+    throw StateError('ساختمان یا نشست کاربری معتبر نیست.');
+  }
+
+  Map<String, dynamic> backupRecord(RecordModel record) => <String, dynamic>{
+        'id': record.id,
+        'created': record.created,
+        'updated': record.updated,
+        'data': Map<String, dynamic>.from(record.data),
+      };
+
+  Future<List<Map<String, dynamic>>> readCollection(String collection, String filter) async {
+    final records = await pb.collection(collection).getFullList(filter: filter, batch: 200);
+    return records.map(backupRecord).toList(growable: false);
+  }
+
+  final buildingRecord = await pb.collection('buildings').getOne(buildingId);
+  final data = <String, dynamic>{
+    'format': 'PGEM_BUILDING_BACKUP',
+    'version': 2,
+    'exported_at': DateTime.now().toUtc().toIso8601String(),
+    'building': backupRecord(buildingRecord),
+    'collections': <String, dynamic>{},
+    'files': <Map<String, dynamic>>[],
+    'notes': <String>[
+      'این فایل شامل داده‌های ساختاری ساختمان و فایل‌های تصویری پیوست‌شده است.',
+      'رمز عبور، توکن ورود و کلیدهای API در فایل قرار نگرفته‌اند.',
+      'بازیابی از طریق سرور و با کنترل دسترسی انجام می‌شود.',
+    ],
+  };
+  final collections = data['collections'] as Map<String, dynamic>;
+  const directCollections = <String>[
+    'members', 'units', 'charges', 'water_bills', 'notifications',
+    'building_messages', 'polls', 'sms_transactions',
+  ];
+  for (final collection in directCollections) {
+    collections[collection] = await readCollection(collection, 'building = "$buildingId"');
+  }
+
+  final charges = await pb.collection('charges').getFullList(
+    filter: 'building = "$buildingId"', batch: 200, fields: 'id');
+  final paymentMap = <String, Map<String, dynamic>>{};
+  for (final charge in charges) {
+    for (final payment in await readCollection('payments', 'charge = "${charge.id}"')) {
+      paymentMap[payment['id'].toString()] = payment;
+    }
+  }
+  collections['payments'] = paymentMap.values.toList(growable: false);
+
+  final polls = await pb.collection('polls').getFullList(
+    filter: 'building = "$buildingId"', batch: 200, fields: 'id');
+  final surveyMap = <String, Map<String, dynamic>>{};
+  for (final poll in polls) {
+    for (final survey in await readCollection('surveys', 'poll = "${poll.id}"')) {
+      surveyMap[survey['id'].toString()] = survey;
+    }
+  }
+  collections['surveys'] = surveyMap.values.toList(growable: false);
+
+  // دریافت فایل‌های واقعی قبض و رسید؛ اگر حتی یک فایل قابل دریافت نباشد، خروجی ناقص تحویل داده نمی‌شود.
+  final attachments = data['files'] as List<Map<String, dynamic>>;
+  Future<void> collectFiles(String collection, String field, List<Map<String, dynamic>> records) async {
+    for (final item in records) {
+      final recordData = item['data'];
+      if (recordData is! Map) continue;
+      final raw = recordData[field];
+      final names = raw is List ? raw.map((e) => e.toString()).toList() :
+          (raw == null || raw.toString().isEmpty ? <String>[] : <String>[raw.toString()]);
+      for (final filename in names) {
+        final record = await pb.collection(collection).getOne(item['id'].toString());
+        final url = pb.files.getURL(record, filename);
+        final response = await http.get(url, headers: {'Authorization': 'Bearer ${pb.authStore.token}'});
+        if (response.statusCode != 200) {
+          throw StateError('دریافت فایل $filename از $collection ناموفق بود (${response.statusCode}).');
+        }
+        attachments.add({
+          'collection': collection,
+          'record_id': item['id'],
+          'field': field,
+          'filename': filename,
+          'mime_type': response.headers['content-type'] ?? 'application/octet-stream',
+          'base64': base64Encode(response.bodyBytes),
+        });
+      }
+    }
+  }
+  await collectFiles('water_bills', 'image', (collections['water_bills'] as List).cast<Map<String, dynamic>>());
+  await collectFiles('payments', 'receipt', (collections['payments'] as List).cast<Map<String, dynamic>>());
+
+  final jsonText = const JsonEncoder.withIndent('  ').convert(data);
+  final directory = await getTemporaryDirectory();
+  final safeName = building.name.replaceAll(RegExp(r'[^a-zA-Z0-9_\-\u0600-\u06FF]+'), '_').replaceAll(RegExp(r'_+'), '_');
+  final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-').split('.').first;
+  final file = File('${directory.path}/PGEM_${safeName}_$stamp.json');
+  await file.writeAsString(jsonText, flush: true);
+  if (!await file.exists() || await file.length() == 0) {
+    throw StateError('فایل پشتیبان به‌درستی ساخته نشد.');
+  }
+  return file;
+}
+
+class _BuildingBackupPage extends StatefulWidget {
+  const _BuildingBackupPage();
+
+  @override
+  State<_BuildingBackupPage> createState() => _BuildingBackupPageState();
+}
+
+class _BuildingBackupPageState extends State<_BuildingBackupPage> {
+  late Future<List<_Building>> _buildingsFuture;
+  final Set<String> _busyIds = <String>{};
+  bool _restoring = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _buildingsFuture = _loadBackupBuildings();
+  }
+
+  Future<List<_Building>> _loadBackupBuildings() async {
+    final userId = pb.authStore.record?.id ?? '';
+    if (userId.isEmpty || !pb.authStore.isValid) throw StateError('برای دریافت فهرست ساختمان‌ها ابتدا وارد حساب شوید.');
+    final byId = <String, _Building>{};
+    final managed = await pb.collection('buildings').getFullList(filter: 'created_by = "$userId"', sort: 'name', batch: 200);
+    for (final record in managed) {
+      final name = (record.data['name'] ?? '').toString().trim();
+      if (name.isEmpty) continue;
+      byId[record.id] = _Building(name, address: (record.data['address'] ?? '').toString())..recordId = record.id;
+    }
+    final memberships = await pb.collection('members').getFullList(filter: 'user = "$userId" && status = "active"', sort: '-created', batch: 200);
+    for (final membership in memberships) {
+      final id = (membership.data['building'] ?? '').toString().trim();
+      if (id.isEmpty || byId.containsKey(id)) continue;
+      try {
+        final record = await pb.collection('buildings').getOne(id);
+        final name = (record.data['name'] ?? '').toString().trim();
+        if (name.isNotEmpty) byId[id] = _Building(name, address: (record.data['address'] ?? '').toString())..recordId = id;
+      } catch (_) { /* عضویت منقضی یا ساختمان حذف‌شده */ }
+    }
+    return byId.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  }
+
+  Future<void> _exportBuilding(_Building building) async {
+    final id = building.recordId ?? '';
+    if (id.isEmpty) return;
+    setState(() => _busyIds.add(id));
+    try {
+      final file = await _createPgemBuildingBackup(building);
+      await Share.shareXFiles([XFile(file.path, mimeType: 'application/json')], text: 'پشتیبان کامل ساختمان ${building.name}');
+      if (!mounted) return;
+      _showMessage('فایل پشتیبان کامل آماده شد. آن را در حافظه گوشی یا فضای امن ذخیره کن.');
+    } catch (e) {
+      _showMessage('ساخت پشتیبان کامل نشد؛ هیچ اطلاعاتی تغییر نکرد. $e', error: true);
+    } finally {
+      if (mounted) setState(() => _busyIds.remove(id));
+    }
+  }
+
+  Future<void> _restoreBackup() async {
+    if (!pb.authStore.isValid || _restoring) return;
+    try {
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        withData: true,
+      );
+      if (picked == null || picked.files.isEmpty) return;
+      final selected = picked.files.single;
+      final rawBytes = selected.bytes ?? (selected.path != null ? await File(selected.path!).readAsBytes() : null);
+      if (rawBytes == null || rawBytes.isEmpty) throw StateError('محتوای فایل قابل خواندن نیست.');
+      final decoded = jsonDecode(utf8.decode(rawBytes));
+      if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || ![1, 2].contains(decoded['version'])) {
+        throw FormatException('این فایل، پشتیبان معتبر PGEM نیست یا نسخه آن پشتیبانی نمی‌شود.');
+      }
+      final oldBuilding = decoded['building'];
+      final collections = decoded['collections'];
+      if (oldBuilding is! Map || collections is! Map) throw FormatException('ساختار فایل پشتیبان ناقص است.');
+      final oldData = oldBuilding['data'];
+      final buildingName = (oldData is Map ? oldData['name'] : null)?.toString() ?? 'ساختمان';
+      if (!mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('بازیابی اطلاعات ساختمان'),
+          content: Text('فایل «${selected.name}» مربوط به ساختمان «$buildingName» است. اطلاعات به‌صورت یک ساختمان جدید بازیابی می‌شود و ساختمان‌های فعلی بازنویسی نمی‌شوند. ادامه می‌دهی؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('انصراف')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('شروع بازیابی')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      setState(() => _restoring = true);
+      final response = await pb.send<Map<String, dynamic>>(
+        '/api/buildings/restore',
+        method: 'POST',
+        body: {'backup': decoded},
+      );
+      if (response['success'] != true) throw StateError((response['error'] ?? 'بازیابی توسط سرور تأیید نشد.').toString());
+      if (!mounted) return;
+      _showMessage('بازیابی ساختمان با موفقیت انجام شد.');
+      setState(() => _buildingsFuture = _loadBackupBuildings());
+    } catch (e) {
+      _showMessage('بازیابی انجام نشد. اطلاعات قبلی دست‌نخورده باقی ماندند. $e', error: true);
+    } finally {
+      if (mounted) setState(() => _restoring = false);
+    }
+  }
+
+  void _showMessage(String message, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(message),
+      backgroundColor: error ? Theme.of(context).colorScheme.error : null,
+      duration: const Duration(seconds: 6),
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('پشتیبان‌گیری و بازیابی داده‌ها')),
+      body: FutureBuilder<List<_Building>>(
+        future: _buildingsFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator());
+          if (snapshot.hasError) return Center(child: Padding(padding: const EdgeInsets.all(24), child: Text('دریافت فهرست ساختمان‌ها ناموفق بود.\n${snapshot.error}', textAlign: TextAlign.center)));
+          final buildings = snapshot.data ?? const <_Building>[];
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. نسخه جدید شامل اطلاعات رکوردها و فایل‌های تصویری قبض و رسید است. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: _restoring ? null : _restoreBackup,
+                icon: _restoring ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.upload_file_rounded),
+                label: const Text('انتخاب فایل و بازیابی اطلاعات'),
+              ),
+              const SizedBox(height: 20),
+              const Text('تهیه فایل پشتیبان', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              if (buildings.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('ساختمانی برای پشتیبان‌گیری پیدا نشد.')),
+              ...buildings.map((building) {
+                final id = building.recordId ?? '';
+                final busy = _busyIds.contains(id);
+                return Card(child: ListTile(
+                  leading: const CircleAvatar(child: Icon(Icons.apartment_rounded)),
+                  title: Text(building.name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: building.address.isEmpty ? null : Text(building.address),
+                  trailing: busy ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.download_outlined),
+                  enabled: !busy && !_restoring,
+                  onTap: busy || _restoring ? null : () => _exportBuilding(building),
+                ));
+              }),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _SmsSettingsPage extends StatefulWidget {
   const _SmsSettingsPage({required this.building});
   final _Building building;
