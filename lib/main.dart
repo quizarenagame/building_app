@@ -6,6 +6,8 @@ import 'dart:math';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:pocketbase/pocketbase.dart';
@@ -230,15 +232,23 @@ class BuildingApp extends StatelessWidget {
               ),
             ),
             themeMode: mode,
-            home: Builder(
-                builder: (context) => Directionality(
-                    textDirection: TextDirection.rtl,
-                    child: _initialHome(context))),
+            // ثابت نگه‌داشتن صفحه ریشه هنگام تغییر تم؛ از بازسازی صفحه و برگشت ناخواسته به خانه جلوگیری می‌کند.
+            home: const _AppEntry(),
           );
         },
       ),
     );
   }
+}
+
+class _AppEntry extends StatelessWidget {
+  const _AppEntry();
+
+  @override
+  Widget build(BuildContext context) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: _initialHome(context),
+      );
 }
 
 String _normalizeRole(String? value) =>
@@ -5790,9 +5800,15 @@ class _ManagerHomeState extends State<_ManagerHome> {
 
     try {
       final backup = await _createPgemBuildingBackup(building);
-      await Share.shareXFiles(
-        [XFile(backup.path, mimeType: 'application/json')],
-        text: 'پشتیبان کامل ساختمان ${building.name}',
+      if (!backup.includesSmsTransactions) {
+        throw StateError(
+          'برای جلوگیری از حذف بدون نسخه پشتیبان کامل، حذف ساختمان فعلاً متوقف شد. '
+          'تراکنش‌های پیامکی فقط از طریق دسترسی مدیریتی سرور قابل دریافت هستند و باید ابتدا مسیر امن خروجی‌گرفتن آن‌ها اضافه شود.',
+        );
+      }
+      await _savePgemBackup(
+        backup,
+        shareText: 'پشتیبان کامل ساختمان ${building.name}',
       );
       if (!mounted) return;
       final saved = await showDialog<bool>(
@@ -11652,61 +11668,56 @@ class _SettingsPageState extends State<_SettingsPage> {
         ),
         const SizedBox(height: 12),
 
+        // تنظیمات ظاهری و شخصی‌سازی در یک گروه واحد
         Card(
-          child: ListTile(
-            leading: _avatarPreview(_selectedAvatarId),
-            title: const Text('انتخاب آواتار گفتگو',
-                style: TextStyle(fontWeight: FontWeight.bold)),
-            trailing: const Icon(Icons.chevron_left_rounded),
-            onTap: _chooseChatAvatar,
-          ),
-        ),
-        const SizedBox(height: 12),
-
-        // دکمه پالت پیشرفته انتخاب رنگ
-        Card(
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: Color(0xFFE7EEEB)),
-          ),
-          child: ListTile(
-            leading: CircleAvatar(
-              backgroundColor: cs.primary.withOpacity(0.1),
-              child: Icon(Icons.palette_outlined, color: cs.primary),
-            ),
-            title: const Text(
-              'پالت پیشرفته انتخاب رنگ',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            subtitle: const Text('انتخاب طیف رنگ دلخواه با پالت کامل'),
-            trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
-            onTap: () => _showColorPicker(context),
-          ),
-        ),
-        const SizedBox(height: 12),
-
-        Card(
-          child: ValueListenableBuilder<ThemeMode>(
-            valueListenable: BuildingApp.themeMode,
-            builder: (context, mode, _) => SwitchListTile.adaptive(
-              secondary: CircleAvatar(
-                backgroundColor: cs.primary.withOpacity(0.1),
-                child: Icon(
-                    mode == ThemeMode.dark
-                        ? Icons.dark_mode_outlined
-                        : Icons.light_mode_outlined,
-                    color: cs.primary),
+          child: Column(
+            children: [
+              ListTile(
+                leading: _avatarPreview(_selectedAvatarId),
+                title: const Text('انتخاب آواتار گفتگو',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
+                trailing: const Icon(Icons.chevron_left_rounded),
+                onTap: _chooseChatAvatar,
               ),
-              title: const Text('حالت تاریک و روشن',
-                  style: TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Text(mode == ThemeMode.dark
-                  ? 'حالت تاریک فعال است'
-                  : 'حالت روشن فعال است'),
-              value: mode == ThemeMode.dark,
-              onChanged: (enabled) => BuildingApp.setThemeMode(
-                  enabled ? ThemeMode.dark : ThemeMode.light),
-            ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: cs.primary.withOpacity(0.1),
+                  child: Icon(Icons.palette_outlined, color: cs.primary),
+                ),
+                title: const Text(
+                  'پالت پیشرفته انتخاب رنگ',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                subtitle: const Text('انتخاب طیف رنگ دلخواه با پالت کامل'),
+                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 16),
+                onTap: () => _showColorPicker(context),
+              ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              ValueListenableBuilder<ThemeMode>(
+                valueListenable: BuildingApp.themeMode,
+                builder: (context, mode, _) => SwitchListTile.adaptive(
+                  secondary: CircleAvatar(
+                    backgroundColor: cs.primary.withOpacity(0.1),
+                    child: Icon(
+                      mode == ThemeMode.dark
+                          ? Icons.dark_mode_outlined
+                          : Icons.light_mode_outlined,
+                      color: cs.primary,
+                    ),
+                  ),
+                  title: const Text('حالت تاریک و روشن',
+                      style: TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text(mode == ThemeMode.dark
+                      ? 'حالت تاریک فعال است'
+                      : 'حالت روشن فعال است'),
+                  value: mode == ThemeMode.dark,
+                  onChanged: (enabled) => BuildingApp.setThemeMode(
+                    enabled ? ThemeMode.dark : ThemeMode.light,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 12),
@@ -11763,7 +11774,6 @@ class _SettingsPageState extends State<_SettingsPage> {
                   'پشتیبان‌گیری داده‌ها',
                   style: TextStyle(fontWeight: FontWeight.bold),
                 ),
-                subtitle: const Text('دریافت فایل پشتیبان از ساختمان‌هایی که عضو آن‌ها هستید'),
                 trailing: const Icon(Icons.chevron_left_rounded),
                 onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
                   builder: (_) => const _BuildingBackupPage(),
@@ -11773,9 +11783,6 @@ class _SettingsPageState extends State<_SettingsPage> {
                 ListTile(
                   leading: const Icon(Icons.sms_outlined),
                   title: const Text('ارسال پیامک'),
-                  subtitle: Text(widget.building == null
-                      ? 'در حال دریافت اطلاعات ساختمان...'
-                      : 'مدیریت پیامک‌های خودکار ساختمان'),
                   trailing: widget.building == null
                       ? const SizedBox(
                           width: 18,
@@ -11812,7 +11819,7 @@ class _SettingsPageState extends State<_SettingsPage> {
 
 // شروع کلاس بعدی در بالاترین سطح:
 /// خروجی مستقل و قابل بازیابی ساختمان؛ فایل‌های تصویری درون JSON به Base64 ذخیره می‌شوند.
-Future<File> _createPgemBuildingBackup(_Building building) async {
+Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final buildingId = (building.recordId ?? '').trim();
   if (buildingId.isEmpty || !pb.authStore.isValid) {
     throw StateError('ساختمان یا نشست کاربری معتبر نیست.');
@@ -11842,12 +11849,13 @@ Future<File> _createPgemBuildingBackup(_Building building) async {
       'این فایل شامل داده‌های ساختاری ساختمان و فایل‌های تصویری پیوست‌شده است.',
       'رمز عبور، توکن ورود و کلیدهای API در فایل قرار نگرفته‌اند.',
       'بازیابی از طریق سرور و با کنترل دسترسی انجام می‌شود.',
+      'تراکنش‌های پیامکی به دلیل محدودیت دسترسی مدیریتی در نسخه موبایل/وب صادر نمی‌شوند.',
     ],
   };
   final collections = data['collections'] as Map<String, dynamic>;
   const directCollections = <String>[
     'members', 'units', 'charges', 'water_bills', 'notifications',
-    'building_messages', 'polls', 'sms_transactions',
+    'building_messages', 'polls',
   ];
   for (final collection in directCollections) {
     collections[collection] = await readCollection(collection, 'building = "$buildingId"');
@@ -11904,15 +11912,58 @@ Future<File> _createPgemBuildingBackup(_Building building) async {
   await collectFiles('payments', 'receipt', (collections['payments'] as List).cast<Map<String, dynamic>>());
 
   final jsonText = const JsonEncoder.withIndent('  ').convert(data);
-  final directory = await getTemporaryDirectory();
-  final safeName = building.name.replaceAll(RegExp(r'[^a-zA-Z0-9_\-\u0600-\u06FF]+'), '_').replaceAll(RegExp(r'_+'), '_');
-  final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-').split('.').first;
-  final file = File('${directory.path}/PGEM_${safeName}_$stamp.json');
-  await file.writeAsString(jsonText, flush: true);
-  if (!await file.exists() || await file.length() == 0) {
-    throw StateError('فایل پشتیبان به‌درستی ساخته نشد.');
+  final safeName = building.name
+      .replaceAll(RegExp(r'[^a-zA-Z0-9_\-\u0600-\u06FF]+'), '_')
+      .replaceAll(RegExp(r'_+'), '_');
+  final stamp = DateTime.now()
+      .toUtc()
+      .toIso8601String()
+      .replaceAll(':', '-')
+      .split('.')
+      .first;
+  final fileName = 'PGEM_${safeName}_$stamp.json';
+  final bytes = Uint8List.fromList(utf8.encode(jsonText));
+  if (bytes.isEmpty) throw StateError('فایل پشتیبان خالی است.');
+  return _PgemBackupData(fileName: fileName, bytes: bytes, includesSmsTransactions: false);
+}
+
+class _PgemBackupData {
+  const _PgemBackupData({
+    required this.fileName,
+    required this.bytes,
+    required this.includesSmsTransactions,
+  });
+  final String fileName;
+  final Uint8List bytes;
+  final bool includesSmsTransactions;
+}
+
+/// در وب، فایل مستقیماً از طریق مرورگر دانلود می‌شود؛ در موبایل/دسکتاپ از پنجره اشتراک‌گذاری استفاده می‌شود.
+Future<void> _savePgemBackup(_PgemBackupData backup, {String? shareText}) async {
+  if (kIsWeb) {
+    final savedName = await FilePicker.platform.saveFile(
+      dialogTitle: 'ذخیره فایل پشتیبان PGEM',
+      fileName: backup.fileName,
+      type: FileType.custom,
+      allowedExtensions: ['json'],
+      bytes: backup.bytes,
+    );
+    if (savedName == null || savedName.isEmpty) {
+      throw StateError('ذخیره فایل توسط کاربر لغو شد.');
+    }
+    return;
   }
-  return file;
+
+  final directory = await getTemporaryDirectory();
+  final file = File('${directory.path}/${backup.fileName}');
+  await file.writeAsBytes(backup.bytes, flush: true);
+  if (!await file.exists() || await file.length() != backup.bytes.length) {
+    throw StateError('فایل پشتیبان به‌درستی ذخیره نشد.');
+  }
+  await Share.shareXFiles(
+    [XFile(file.path, mimeType: 'application/json', name: backup.fileName)],
+    text: shareText ?? 'فایل پشتیبان PGEM',
+  );
 }
 
 class _BuildingBackupPage extends StatefulWidget {
@@ -11961,8 +12012,11 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
     if (id.isEmpty) return;
     setState(() => _busyIds.add(id));
     try {
-      final file = await _createPgemBuildingBackup(building);
-      await Share.shareXFiles([XFile(file.path, mimeType: 'application/json')], text: 'پشتیبان کامل ساختمان ${building.name}');
+      final backup = await _createPgemBuildingBackup(building);
+      await _savePgemBackup(
+        backup,
+        shareText: 'پشتیبان کامل ساختمان ${building.name}',
+      );
       if (!mounted) return;
       _showMessage('فایل پشتیبان کامل آماده شد. آن را در حافظه گوشی یا فضای امن ذخیره کن.');
     } catch (e) {
@@ -11982,7 +12036,10 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       );
       if (picked == null || picked.files.isEmpty) return;
       final selected = picked.files.single;
-      final rawBytes = selected.bytes ?? (selected.path != null ? await File(selected.path!).readAsBytes() : null);
+      final rawBytes = selected.bytes ??
+          (!kIsWeb && selected.path != null
+              ? await File(selected.path!).readAsBytes()
+              : null);
       if (rawBytes == null || rawBytes.isEmpty) throw StateError('محتوای فایل قابل خواندن نیست.');
       final decoded = jsonDecode(utf8.decode(rawBytes));
       if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || ![1, 2].contains(decoded['version'])) {
@@ -12046,7 +12103,7 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. نسخه جدید شامل اطلاعات رکوردها و فایل‌های تصویری قبض و رسید است. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
+              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل اطلاعات رکوردهای قابل‌دسترسی و تصاویر قبض و رسید است. تراکنش‌های پیامکی به دلیل محدودیت دسترسی فعلاً صادر نمی‌شوند؛ بنابراین حذف ساختمان تا اضافه‌شدن خروجی امن این تراکنش‌ها متوقف است. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
               const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: _restoring ? null : _restoreBackup,
