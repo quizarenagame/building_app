@@ -5776,6 +5776,13 @@ class _ManagerHomeState extends State<_ManagerHome> {
       );
 
   Future<void> _deleteManagedBuilding(_Building building) async {
+    if (!_pgemSecureDeleteEndpointReady) {
+      _toast(
+        'پشتیبان‌گیری پیامک‌ها آماده‌سازی شده، اما حذف تا تکمیل و آزمون مسیر امن سرور غیرفعال است.',
+        error: true,
+      );
+      return;
+    }
     final recordId = (building.recordId ?? '').trim();
     if (recordId.isEmpty || !pb.authStore.isValid) {
       _toast('شناسه ساختمان یا نشست کاربری معتبر نیست.', error: true);
@@ -11818,6 +11825,9 @@ class _SettingsPageState extends State<_SettingsPage> {
 } // <--- بستن کلاس _SettingsPageState (این خط حتماً لازم است تا خطای 4572 رفع شود)
 
 // شروع کلاس بعدی در بالاترین سطح:
+// تا زمان آماده‌شدن و آزمون مسیر حذف امن سمت سرور، حذف ساختمان عمداً غیرفعال می‌ماند.
+const bool _pgemSecureDeleteEndpointReady = false;
+
 /// خروجی مستقل و قابل بازیابی ساختمان؛ فایل‌های تصویری درون JSON به Base64 ذخیره می‌شوند.
 Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final buildingId = (building.recordId ?? '').trim();
@@ -11849,7 +11859,8 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
       'این فایل شامل داده‌های ساختاری ساختمان و فایل‌های تصویری پیوست‌شده است.',
       'رمز عبور، توکن ورود و کلیدهای API در فایل قرار نگرفته‌اند.',
       'بازیابی از طریق سرور و با کنترل دسترسی انجام می‌شود.',
-      'تراکنش‌های پیامکی به دلیل محدودیت دسترسی مدیریتی در نسخه موبایل/وب صادر نمی‌شوند.',
+      'تراکنش‌های پیامکی ساختمان از مسیر احرازشده سرور دریافت می‌شوند.',
+      'اطلاعات کیف پول و تراکنش‌های شارژ کیف پول در پشتیبان ساختمان قرار نمی‌گیرند.',
     ],
   };
   final collections = data['collections'] as Map<String, dynamic>;
@@ -11880,6 +11891,26 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
     }
   }
   collections['surveys'] = surveyMap.values.toList(growable: false);
+
+  // تراکنش‌های پیامکی فقط از مسیر امن سرور دریافت می‌شوند؛
+  // هیچ دسترسی عمومی به collection مربوط به sms_transactions باز نمی‌شود.
+  final smsResponse = await pb.send<Map<String, dynamic>>(
+    '/api/buildings/backup-sms',
+    method: 'POST',
+    body: {'buildingId': buildingId},
+  );
+  if (smsResponse['success'] != true ||
+      smsResponse['buildingId']?.toString() != buildingId ||
+      smsResponse['transactions'] is! List) {
+    throw StateError(
+      (smsResponse['error'] ?? 'دریافت تاریخچه پیامک ساختمان از سرور ناموفق بود.').toString(),
+    );
+  }
+  collections['sms_transactions'] =
+      (smsResponse['transactions'] as List)
+          .whereType<Map>()
+          .map((row) => Map<String, dynamic>.from(row))
+          .toList(growable: false);
 
   // دریافت فایل‌های واقعی قبض و رسید؛ اگر حتی یک فایل قابل دریافت نباشد، خروجی ناقص تحویل داده نمی‌شود.
   final attachments = data['files'] as List<Map<String, dynamic>>;
@@ -11924,7 +11955,7 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final fileName = 'PGEM_${safeName}_$stamp.json';
   final bytes = Uint8List.fromList(utf8.encode(jsonText));
   if (bytes.isEmpty) throw StateError('فایل پشتیبان خالی است.');
-  return _PgemBackupData(fileName: fileName, bytes: bytes, includesSmsTransactions: false);
+  return _PgemBackupData(fileName: fileName, bytes: bytes, includesSmsTransactions: true);
 }
 
 class _PgemBackupData {
@@ -11941,16 +11972,15 @@ class _PgemBackupData {
 /// در وب، فایل مستقیماً از طریق مرورگر دانلود می‌شود؛ در موبایل/دسکتاپ از پنجره اشتراک‌گذاری استفاده می‌شود.
 Future<void> _savePgemBackup(_PgemBackupData backup, {String? shareText}) async {
   if (kIsWeb) {
-    final savedName = await FilePicker.platform.saveFile(
+    // در وب، file_picker پس از آغاز دانلود ممکن است عمداً null برگرداند؛
+    // بنابراین null به معنی لغو دانلود نیست و نباید خطا تلقی شود.
+    await FilePicker.platform.saveFile(
       dialogTitle: 'ذخیره فایل پشتیبان PGEM',
       fileName: backup.fileName,
       type: FileType.custom,
       allowedExtensions: ['json'],
       bytes: backup.bytes,
     );
-    if (savedName == null || savedName.isEmpty) {
-      throw StateError('ذخیره فایل توسط کاربر لغو شد.');
-    }
     return;
   }
 
@@ -12103,7 +12133,7 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل اطلاعات رکوردهای قابل‌دسترسی و تصاویر قبض و رسید است. تراکنش‌های پیامکی به دلیل محدودیت دسترسی فعلاً صادر نمی‌شوند؛ بنابراین حذف ساختمان تا اضافه‌شدن خروجی امن این تراکنش‌ها متوقف است. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
+              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل اطلاعات رکوردهای قابل‌دسترسی و تصاویر قبض و رسید است. تراکنش‌های پیامکی هر ساختمان از مسیر امن سرور در فایل پشتیبان قرار می‌گیرند. حذف ساختمان تا تکمیل و آزمون مسیر حذف امن سرور غیرفعال است. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
               const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: _restoring ? null : _restoreBackup,
