@@ -5776,13 +5776,6 @@ class _ManagerHomeState extends State<_ManagerHome> {
       );
 
   Future<void> _deleteManagedBuilding(_Building building) async {
-    if (!_pgemSecureDeleteEndpointReady) {
-      _toast(
-        'پشتیبان‌گیری پیامک‌ها آماده‌سازی شده، اما حذف تا تکمیل و آزمون مسیر امن سرور غیرفعال است.',
-        error: true,
-      );
-      return;
-    }
     final recordId = (building.recordId ?? '').trim();
     if (recordId.isEmpty || !pb.authStore.isValid) {
       _toast('شناسه ساختمان یا نشست کاربری معتبر نیست.', error: true);
@@ -5809,8 +5802,7 @@ class _ManagerHomeState extends State<_ManagerHome> {
       final backup = await _createPgemBuildingBackup(building);
       if (!backup.includesSmsTransactions) {
         throw StateError(
-          'برای جلوگیری از حذف بدون نسخه پشتیبان کامل، حذف ساختمان فعلاً متوقف شد. '
-          'تراکنش‌های پیامکی فقط از طریق دسترسی مدیریتی سرور قابل دریافت هستند و باید ابتدا مسیر امن خروجی‌گرفتن آن‌ها اضافه شود.',
+          'فایل پشتیبان شامل همه تراکنش‌های پیامکی نیست؛ برای جلوگیری از حذف ناقص، عملیات متوقف شد.',
         );
       }
       await _savePgemBackup(
@@ -5835,7 +5827,7 @@ class _ManagerHomeState extends State<_ManagerHome> {
       final result = await pb.send<Map<String, dynamic>>(
         '/api/buildings/delete',
         method: 'POST',
-        body: {'buildingId': recordId},
+        body: {'buildingId': recordId, 'backupToken': backup.backupToken},
       );
       if (result['success'] != true) {
         throw StateError((result['error'] ?? 'سرور حذف ساختمان را تأیید نکرد.').toString());
@@ -6229,6 +6221,7 @@ class _ResidentHomeState extends State<_ResidentHome> {
         _searchByUniqueCode ||
         _searchByCity ||
         _searchByProvince)) {
+      setState(() => _isSearching = false);
       _toast('حداقل یک گزینهٔ جست‌وجو را انتخاب کنید.', error: true);
       return;
     }
@@ -6244,33 +6237,43 @@ class _ResidentHomeState extends State<_ResidentHome> {
       if (seen.add(key)) results.add(b);
     }
 
-    for (final b in AppSharedState.instance.buildings.values) {
-      add(b);
-    }
+    // Public discovery must use the sanitized server response only.
+    // Do not mix in cached full building objects from a previous local session.
     try {
-      final records = await pb.collection('buildings').getFullList(batch: 200);
-      for (final record in records) {
-        final data = record.data;
+      final response = await http.post(
+        Uri.parse('${pb.baseURL}/api/buildings/search-safe'),
+        headers: {
+          'Authorization': 'Bearer ${pb.authStore.token}',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(<String, dynamic>{}),
+      );
+      if (response.statusCode != 200) {
+        throw StateError('جست‌وجوی امن ساختمان ناموفق بود (${response.statusCode}).');
+      }
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map || decoded['success'] != true || decoded['items'] is! List) {
+        throw const FormatException('پاسخ جست‌وجوی امن ساختمان معتبر نیست.');
+      }
+      for (final item in decoded['items'] as List) {
+        if (item is! Map) continue;
+        final data = Map<String, dynamic>.from(item);
         final name = (data['name'] ?? '').toString().trim();
         final address = (data['address'] ?? '').toString().trim();
         final code = (data['building_code'] ?? '').toString().trim();
-        final province =
-            (data['province'] ?? data['state'] ?? '').toString().trim();
-        final city = (data['city'] ?? data['town'] ?? '').toString().trim();
+        final province = (data['province'] ?? '').toString().trim();
+        final city = (data['city'] ?? '').toString().trim();
         if (name.isEmpty) continue;
-        final b =
-            AppSharedState.instance.buildingByName(name, address: address);
+        final b = _Building(name, address: address);
+        b.recordId = (data['id'] ?? '').toString();
         b.address = address;
         b.province = province;
         b.city = city;
         if (code.isNotEmpty) b.buildingCode = code;
-        _applyBuildingRecord(b, record);
+        // This is intentionally a sanitized public-discovery structure only.
+        // The server omits all financial and personally identifying fields.
+        _applyBuildingStructure(b, data['floors_data']);
         if (!_matchesSelectedSearchFields(b, query)) continue;
-        if (b.floors.isEmpty) {
-          final cache = await _restoreCachedBuilding(_buildingCacheKey(b));
-          if (cache != null)
-            _applyBuildingStructure(b, _buildingStructure(cache));
-        }
         add(b);
       }
     } catch (_) {
@@ -11825,9 +11828,6 @@ class _SettingsPageState extends State<_SettingsPage> {
 } // <--- بستن کلاس _SettingsPageState (این خط حتماً لازم است تا خطای 4572 رفع شود)
 
 // شروع کلاس بعدی در بالاترین سطح:
-// تا زمان آماده‌شدن و آزمون مسیر حذف امن سمت سرور، حذف ساختمان عمداً غیرفعال می‌ماند.
-const bool _pgemSecureDeleteEndpointReady = false;
-
 /// خروجی مستقل و قابل بازیابی ساختمان؛ فایل‌های تصویری درون JSON به Base64 ذخیره می‌شوند.
 Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final buildingId = (building.recordId ?? '').trim();
@@ -11850,7 +11850,9 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final buildingRecord = await pb.collection('buildings').getOne(buildingId);
   final data = <String, dynamic>{
     'format': 'PGEM_BUILDING_BACKUP',
-    'version': 2,
+    'version': 3,
+    'includesSmsTransactions': true,
+    'counts': <String, int>{},
     'exported_at': DateTime.now().toUtc().toIso8601String(),
     'building': backupRecord(buildingRecord),
     'collections': <String, dynamic>{},
@@ -11859,8 +11861,7 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
       'این فایل شامل داده‌های ساختاری ساختمان و فایل‌های تصویری پیوست‌شده است.',
       'رمز عبور، توکن ورود و کلیدهای API در فایل قرار نگرفته‌اند.',
       'بازیابی از طریق سرور و با کنترل دسترسی انجام می‌شود.',
-      'تراکنش‌های پیامکی ساختمان از مسیر احرازشده سرور دریافت می‌شوند.',
-      'اطلاعات کیف پول و تراکنش‌های شارژ کیف پول در پشتیبان ساختمان قرار نمی‌گیرند.',
+      'تراکنش‌های پیامکی مرتبط با همین ساختمان از مسیر امن سرور دریافت و در فایل ثبت می‌شوند.',
     ],
   };
   final collections = data['collections'] as Map<String, dynamic>;
@@ -11880,6 +11881,16 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
       paymentMap[payment['id'].toString()] = payment;
     }
   }
+  // Some historical payments may be linked to a member without a charge.
+  // The delete endpoint removes both kinds, so the backup must include both.
+  final members = (collections['members'] as List).cast<Map<String, dynamic>>();
+  for (final member in members) {
+    final memberId = member['id']?.toString() ?? '';
+    if (memberId.isEmpty) continue;
+    for (final payment in await readCollection('payments', 'member = "$memberId"')) {
+      paymentMap[payment['id'].toString()] = payment;
+    }
+  }
   collections['payments'] = paymentMap.values.toList(growable: false);
 
   final polls = await pb.collection('polls').getFullList(
@@ -11892,25 +11903,33 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   }
   collections['surveys'] = surveyMap.values.toList(growable: false);
 
-  // تراکنش‌های پیامکی فقط از مسیر امن سرور دریافت می‌شوند؛
-  // هیچ دسترسی عمومی به collection مربوط به sms_transactions باز نمی‌شود.
+  // تراکنش‌های پیامکی فقط از مسیر احرازشده سرور خوانده می‌شوند؛
+  // این مسیر فقط رکوردهای دارای buildingId همین ساختمان را برمی‌گرداند.
   final smsResponse = await pb.send<Map<String, dynamic>>(
     '/api/buildings/backup-sms',
     method: 'POST',
     body: {'buildingId': buildingId},
   );
+  final smsRaw = smsResponse['transactions'];
+  final backupToken = smsResponse['backupToken']?.toString() ?? '';
   if (smsResponse['success'] != true ||
       smsResponse['buildingId']?.toString() != buildingId ||
-      smsResponse['transactions'] is! List) {
-    throw StateError(
-      (smsResponse['error'] ?? 'دریافت تاریخچه پیامک ساختمان از سرور ناموفق بود.').toString(),
-    );
+      backupToken.isEmpty || smsRaw is! List || smsResponse['count'] != smsRaw.length) {
+    throw StateError('دریافت کامل تراکنش‌های پیامکی از سرور تأیید نشد؛ پشتیبان ناقص ساخته نمی‌شود.');
   }
-  collections['sms_transactions'] =
-      (smsResponse['transactions'] as List)
-          .whereType<Map>()
-          .map((row) => Map<String, dynamic>.from(row))
-          .toList(growable: false);
+  collections['sms_transactions'] = smsRaw
+      .map((item) => Map<String, dynamic>.from(item as Map))
+      .toList(growable: false);
+  data['backupToken'] = backupToken;
+
+  // ثبت تعداد هر مجموعه برای کنترل سلامت فایل هنگام بازیابی.
+  final counts = data['counts'] as Map<String, int>;
+  for (final entry in collections.entries) {
+    if (entry.value is! List) {
+      throw StateError('ساختار مجموعه ${entry.key} برای پشتیبان معتبر نیست.');
+    }
+    counts[entry.key] = (entry.value as List).length;
+  }
 
   // دریافت فایل‌های واقعی قبض و رسید؛ اگر حتی یک فایل قابل دریافت نباشد، خروجی ناقص تحویل داده نمی‌شود.
   final attachments = data['files'] as List<Map<String, dynamic>>;
@@ -11955,7 +11974,12 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final fileName = 'PGEM_${safeName}_$stamp.json';
   final bytes = Uint8List.fromList(utf8.encode(jsonText));
   if (bytes.isEmpty) throw StateError('فایل پشتیبان خالی است.');
-  return _PgemBackupData(fileName: fileName, bytes: bytes, includesSmsTransactions: true);
+  return _PgemBackupData(
+    fileName: fileName,
+    bytes: bytes,
+    includesSmsTransactions: true,
+    backupToken: backupToken,
+  );
 }
 
 class _PgemBackupData {
@@ -11963,10 +11987,12 @@ class _PgemBackupData {
     required this.fileName,
     required this.bytes,
     required this.includesSmsTransactions,
+    required this.backupToken,
   });
   final String fileName;
   final Uint8List bytes;
   final bool includesSmsTransactions;
+  final String backupToken;
 }
 
 /// در وب، فایل مستقیماً از طریق مرورگر دانلود می‌شود؛ در موبایل/دسکتاپ از پنجره اشتراک‌گذاری استفاده می‌شود.
@@ -12072,8 +12098,8 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
               : null);
       if (rawBytes == null || rawBytes.isEmpty) throw StateError('محتوای فایل قابل خواندن نیست.');
       final decoded = jsonDecode(utf8.decode(rawBytes));
-      if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || ![1, 2].contains(decoded['version'])) {
-        throw FormatException('این فایل، پشتیبان معتبر PGEM نیست یا نسخه آن پشتیبانی نمی‌شود.');
+      if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || decoded['version'] != 3 || decoded['includesSmsTransactions'] != true) {
+        throw FormatException('این فایل، پشتیبان کامل PGEM نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
       }
       final oldBuilding = decoded['building'];
       final collections = decoded['collections'];
@@ -12102,7 +12128,9 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       if (response['success'] != true) throw StateError((response['error'] ?? 'بازیابی توسط سرور تأیید نشد.').toString());
       if (!mounted) return;
       _showMessage('بازیابی ساختمان با موفقیت انجام شد.');
-      setState(() => _buildingsFuture = _loadBackupBuildings());
+      setState(() {
+        _buildingsFuture = _loadBackupBuildings();
+      });
     } catch (e) {
       _showMessage('بازیابی انجام نشد. اطلاعات قبلی دست‌نخورده باقی ماندند. $e', error: true);
     } finally {
@@ -12133,7 +12161,7 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل اطلاعات رکوردهای قابل‌دسترسی و تصاویر قبض و رسید است. تراکنش‌های پیامکی هر ساختمان از مسیر امن سرور در فایل پشتیبان قرار می‌گیرند. حذف ساختمان تا تکمیل و آزمون مسیر حذف امن سرور غیرفعال است. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
+              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل رکوردهای ساختمان، تراکنش‌های پیامکی همان ساختمان و تصاویر قبض و رسید است. کامل‌بودن تعداد رکوردها هنگام بازیابی کنترل می‌شود. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
               const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: _restoring ? null : _restoreBackup,
