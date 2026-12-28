@@ -36,7 +36,9 @@ if (flutterVersionName == null) {
 android {
     namespace "ir.pgem.building_app"
 
+    // Required by the current Android dependencies
     compileSdk 36
+
     ndkVersion "28.2.13676358"
 
     compileOptions {
