@@ -2674,6 +2674,38 @@ class AppSharedState {
     return null;
   }
 
+  /// ساختمان دارای شناسه سرور باید مستقل از نام/آدرس نگهداری شود.
+  /// نام و آدرس ممکن است بین چند ساختمان کاملاً یکسان باشند.
+  _Building buildingByRecordId(String recordId, String name,
+      {String address = ''}) {
+    final id = recordId.trim();
+    final displayName = name.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (id.isEmpty) return buildingByName(displayName, address: address);
+    _Building? existing;
+    String? existingKey;
+    for (final entry in buildings.entries) {
+      if (entry.value.recordId == id) {
+        existing = entry.value;
+        existingKey = entry.key;
+        break;
+      }
+    }
+    if (existing != null) {
+      if (displayName.isNotEmpty) existing.name = displayName;
+      if (address.trim().isNotEmpty) existing.address = address.trim();
+      final idKey = 'id:$id';
+      if (existingKey != idKey) {
+        buildings.remove(existingKey);
+        buildings[idKey] = existing;
+      }
+      return existing;
+    }
+    final building = _Building(displayName, address: address.trim())
+      ..recordId = id;
+    buildings['id:$id'] = building;
+    return building;
+  }
+
   _Building buildingByName(String name, {String address = ''}) {
     final displayName = name.trim().replaceAll(RegExp(r'\s+'), ' ');
     _Building? existing;
@@ -3195,11 +3227,14 @@ Future<_Building?> _restoreCachedBuilding(String cacheKey) async {
     final d = Map<String, dynamic>.from(data);
     final name = (d['name'] ?? '').toString().trim();
     if (name.isEmpty) return null;
-    final b = AppSharedState.instance
-        .buildingByName(name, address: (d['address'] ?? '').toString());
-    b.recordId = (d['recordId'] ?? '').toString().isEmpty
-        ? null
-        : d['recordId'].toString();
+    final cachedRecordId = (d['recordId'] ?? '').toString().trim();
+    final cachedAddress = (d['address'] ?? '').toString();
+    final b = cachedRecordId.isNotEmpty
+        ? AppSharedState.instance.buildingByRecordId(
+            cachedRecordId, name, address: cachedAddress)
+        : AppSharedState.instance.buildingByName(
+            name, address: cachedAddress);
+    b.recordId = cachedRecordId.isEmpty ? null : cachedRecordId;
     b.createdBy = (d['created_by'] ?? '').toString().isEmpty
         ? null
         : d['created_by'].toString();
@@ -4390,11 +4425,23 @@ class _DashboardPageState extends State<DashboardPage> {
         }
       }
     }
-    if (building == null && buildingName.isNotEmpty) {
+    if (building == null && buildingId.isNotEmpty && pb.authStore.isValid) {
+      try {
+        final record = await pb.collection('buildings').getOne(buildingId);
+        final name = (record.data['name'] ?? buildingName).toString().trim();
+        if (name.isNotEmpty) {
+          building = AppSharedState.instance.buildingByRecordId(
+              record.id, name,
+              address: (record.data['address'] ?? '').toString());
+          _applyBuildingRecord(building, record);
+        }
+      } catch (e) {
+        debugPrint('Resident building lookup by ID failed: $e');
+      }
+    }
+    if (building == null && buildingName.isNotEmpty && buildingId.isEmpty) {
       building = AppSharedState.instance.buildingByName(buildingName,
           address: (membership['address'] ?? '').toString());
-      if (building.recordId == null && buildingId.isNotEmpty)
-        building.recordId = buildingId;
       building.buildingCode =
           (membership['building_code'] ?? building.buildingCode).toString();
     }
@@ -4493,8 +4540,9 @@ class _DashboardPageState extends State<DashboardPage> {
       for (final cached in cachedBuildings) {
         if (cached != null && cached.createdBy == userId) {
           AppSharedState.instance.buildings[
-                  '${AppSharedState.instance._key(cached.name)}|${AppSharedState.instance._key(cached.address)}'] =
-              cached;
+              cached.recordId?.isNotEmpty == true
+                  ? 'id:${cached.recordId}'
+                  : '${AppSharedState.instance._key(cached.name)}|${AppSharedState.instance._key(cached.address)}'] = cached;
         }
       }
       final cachedManaged = AppSharedState.instance.buildings.values
@@ -4525,8 +4573,8 @@ class _DashboardPageState extends State<DashboardPage> {
         final name = (record.data['name'] ?? '').toString().trim();
         if (name.isEmpty) continue;
         final address = (record.data['address'] ?? '').toString().trim();
-        final building =
-            AppSharedState.instance.buildingByName(name, address: address);
+        final building = AppSharedState.instance.buildingByRecordId(
+            record.id, name, address: address);
         _applyBuildingRecord(building, record);
         final cached =
             await _restoreCachedBuilding(_buildingCacheKey(building));
@@ -4948,6 +4996,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 role: _currentRole,
                 specialties: _serviceSpecialties,
                 onSpecialtiesChanged: _saveServiceSpecialties,
+                onBuildingsRefreshed: _isManager ? _loadManagerBuildings : null,
                 building: _joinedBuilding,
                 isManager: _isManager,
               ),
@@ -5017,6 +5066,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 role: _currentRole,
                 specialties: _serviceSpecialties,
                 onSpecialtiesChanged: _saveServiceSpecialties,
+                onBuildingsRefreshed: _isManager ? _loadManagerBuildings : null,
                 building: _joinedBuilding,
                 isManager: _isManager,
               ),
@@ -5852,21 +5902,19 @@ class _ManagerHomeState extends State<_ManagerHome> {
 
   Widget _myBuildingsSection(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final seenRecordIds = <String>{};
-    final seenNameAddresses = <String>{};
+    final currentUserId = pb.authStore.record?.id ?? '';
+    final seenBuildingKeys = <String>{};
     final buildings = AppSharedState.instance.buildings.values
-        .where((b) =>
-            b.createdBy == (pb.authStore.record?.id ?? widget.managerName) ||
-            b.createdBy == widget.managerName ||
-            b.occupants.values.any((m) => m.name == widget.managerName))
+        .where((b) => currentUserId.isNotEmpty && b.createdBy == currentUserId)
         .where((b) {
-      final recordId = b.recordId?.trim() ?? '';
-      final nameAddress =
-          '${b.name.trim().toLowerCase()}|${b.address.trim().toLowerCase()}';
-      final isUniqueById = recordId.isEmpty || seenRecordIds.add(recordId);
-      final isUniqueByNameAddress = seenNameAddresses.add(nameAddress);
-      return isUniqueById && isUniqueByNameAddress;
-    }).toList();
+          final id = b.recordId?.trim() ?? '';
+          // اگر شناسه سرور وجود دارد فقط همان شناسه هویت ساختمان است؛
+          // نام و آدرس یکسان نباید دو ساختمان مستقل را ادغام کند.
+          final key = id.isNotEmpty
+              ? 'id:$id'
+              : 'local:${b.name.trim().toLowerCase()}|${b.address.trim().toLowerCase()}';
+          return seenBuildingKeys.add(key);
+        }).toList();
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const Padding(
         padding: EdgeInsets.only(bottom: 8, top: 8),
@@ -6132,8 +6180,9 @@ class _ResidentHomeState extends State<_ResidentHome> {
           }
           _Building? building;
           for (final candidate in AppSharedState.instance.buildings.values) {
-            if ((buildingId.isNotEmpty && candidate.recordId == buildingId) ||
-                (buildingName.isNotEmpty &&
+            if (buildingId.isNotEmpty
+                ? candidate.recordId == buildingId
+                : (buildingName.isNotEmpty &&
                     _normalizeSearchText(candidate.name) ==
                         _normalizeSearchText(buildingName))) {
               building = candidate;
@@ -6146,7 +6195,8 @@ class _ResidentHomeState extends State<_ResidentHome> {
                   await pb.collection('buildings').getOne(buildingId);
               final name = (record.data['name'] ?? '').toString().trim();
               if (name.isNotEmpty) {
-                building = AppSharedState.instance.buildingByName(name,
+                building = AppSharedState.instance.buildingByRecordId(
+                    record.id, name,
                     address: (record.data['address'] ?? '').toString());
                 _applyBuildingRecord(building, record);
                 if (building.floors.isEmpty) {
@@ -6159,7 +6209,7 @@ class _ResidentHomeState extends State<_ResidentHome> {
               }
             } catch (_) {}
           }
-          if (building == null && buildingName.isNotEmpty) {
+          if (building == null && buildingName.isNotEmpty && buildingId.isEmpty) {
             building = AppSharedState.instance.buildingByName(buildingName,
                 address: (data['address'] ?? '').toString());
             building.recordId =
@@ -11480,6 +11530,7 @@ class _SettingsPage extends StatefulWidget {
     required this.role,
     required this.specialties,
     required this.onSpecialtiesChanged,
+    this.onBuildingsRefreshed,
     this.building,
     this.isManager = false,
   });
@@ -11487,6 +11538,7 @@ class _SettingsPage extends StatefulWidget {
   final String phoneNumber, role;
   final List<String> specialties;
   final ValueChanged<List<String>> onSpecialtiesChanged;
+  final Future<void> Function()? onBuildingsRefreshed;
   final _Building? building;
   final bool isManager;
   @override
@@ -11778,17 +11830,21 @@ class _SettingsPageState extends State<_SettingsPage> {
                 trailing: const Icon(Icons.chevron_left_rounded),
                 onTap: widget.onRoleChange,
               ),
-              ListTile(
-                leading: const Icon(Icons.backup_outlined),
-                title: const Text(
-                  'پشتیبان‌گیری داده‌ها',
-                  style: TextStyle(fontWeight: FontWeight.bold),
+              if (widget.isManager)
+                ListTile(
+                  leading: const Icon(Icons.backup_outlined),
+                  title: const Text(
+                    'پشتیبان‌گیری داده‌ها',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  trailing: const Icon(Icons.chevron_left_rounded),
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (_) => _BuildingBackupPage(
+                      isManager: widget.isManager,
+                      onBuildingsRefreshed: widget.onBuildingsRefreshed,
+                    ),
+                  )),
                 ),
-                trailing: const Icon(Icons.chevron_left_rounded),
-                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                  builder: (_) => const _BuildingBackupPage(),
-                )),
-              ),
               if (widget.isManager)
                 ListTile(
                   leading: const Icon(Icons.sms_outlined),
@@ -11829,6 +11885,16 @@ class _SettingsPageState extends State<_SettingsPage> {
 
 // شروع کلاس بعدی در بالاترین سطح:
 /// خروجی مستقل و قابل بازیابی ساختمان؛ فایل‌های تصویری درون JSON به Base64 ذخیره می‌شوند.
+String _pgemCreateBackupId() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  final random = Random.secure();
+  return List<String>.generate(
+    48,
+    (_) => alphabet[random.nextInt(alphabet.length)],
+    growable: false,
+  ).join();
+}
+
 Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final buildingId = (building.recordId ?? '').trim();
   if (buildingId.isEmpty || !pb.authStore.isValid) {
@@ -11848,9 +11914,12 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   }
 
   final buildingRecord = await pb.collection('buildings').getOne(buildingId);
+  // شناسه ثابت و تصادفی؛ داخل خود JSON ذخیره می‌شود و با هر بار بازیابی تغییر نمی‌کند.
+  final backupId = _pgemCreateBackupId();
   final data = <String, dynamic>{
     'format': 'PGEM_BUILDING_BACKUP',
     'version': 3,
+    'backup_id': backupId,
     'includesSmsTransactions': true,
     'counts': <String, int>{},
     'exported_at': DateTime.now().toUtc().toIso8601String(),
@@ -12023,7 +12092,9 @@ Future<void> _savePgemBackup(_PgemBackupData backup, {String? shareText}) async 
 }
 
 class _BuildingBackupPage extends StatefulWidget {
-  const _BuildingBackupPage();
+  const _BuildingBackupPage({required this.isManager, this.onBuildingsRefreshed});
+  final bool isManager;
+  final Future<void> Function()? onBuildingsRefreshed;
 
   @override
   State<_BuildingBackupPage> createState() => _BuildingBackupPageState();
@@ -12041,31 +12112,40 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
   }
 
   Future<List<_Building>> _loadBackupBuildings() async {
+    if (!widget.isManager) {
+      throw StateError('تهیه پشتیبان فقط برای نقش مدیر مجاز است.');
+    }
     final userId = pb.authStore.record?.id ?? '';
-    if (userId.isEmpty || !pb.authStore.isValid) throw StateError('برای دریافت فهرست ساختمان‌ها ابتدا وارد حساب شوید.');
+    if (userId.isEmpty || !pb.authStore.isValid) {
+      throw StateError('برای دریافت فهرست ساختمان‌ها ابتدا وارد حساب شوید.');
+    }
+    final managed = await pb.collection('buildings').getFullList(
+      filter: 'created_by = "$userId"',
+      sort: 'name',
+      batch: 200,
+    );
     final byId = <String, _Building>{};
-    final managed = await pb.collection('buildings').getFullList(filter: 'created_by = "$userId"', sort: 'name', batch: 200);
     for (final record in managed) {
       final name = (record.data['name'] ?? '').toString().trim();
       if (name.isEmpty) continue;
-      byId[record.id] = _Building(name, address: (record.data['address'] ?? '').toString())..recordId = record.id;
+      byId[record.id] = _Building(
+        name,
+        address: (record.data['address'] ?? '').toString(),
+      )
+        ..recordId = record.id
+        ..createdBy = (record.data['created_by'] ?? '').toString();
     }
-    final memberships = await pb.collection('members').getFullList(filter: 'user = "$userId" && status = "active"', sort: '-created', batch: 200);
-    for (final membership in memberships) {
-      final id = (membership.data['building'] ?? '').toString().trim();
-      if (id.isEmpty || byId.containsKey(id)) continue;
-      try {
-        final record = await pb.collection('buildings').getOne(id);
-        final name = (record.data['name'] ?? '').toString().trim();
-        if (name.isNotEmpty) byId[id] = _Building(name, address: (record.data['address'] ?? '').toString())..recordId = id;
-      } catch (_) { /* عضویت منقضی یا ساختمان حذف‌شده */ }
-    }
-    return byId.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return byId.values.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
   }
 
   Future<void> _exportBuilding(_Building building) async {
     final id = building.recordId ?? '';
-    if (id.isEmpty) return;
+    final userId = pb.authStore.record?.id ?? '';
+    if (!widget.isManager || id.isEmpty || userId.isEmpty || building.createdBy != userId) {
+      _showMessage('تهیه پشتیبان فقط برای ساختمان‌های تحت مدیریت حساب مدیر مجاز است.', error: true);
+      return;
+    }
     setState(() => _busyIds.add(id));
     try {
       final backup = await _createPgemBuildingBackup(building);
@@ -12101,6 +12181,18 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || decoded['version'] != 3 || decoded['includesSmsTransactions'] != true) {
         throw FormatException('این فایل، پشتیبان کامل PGEM نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
       }
+      // فایل‌های نسخه ۳ قدیمی backup_id ندارند؛ توکن ثابت داخل همان فایل
+      // برای جلوگیری از بازیابی تکراری آن فایل به‌عنوان شناسه استفاده می‌شود.
+      final existingBackupId = decoded['backup_id']?.toString().trim() ?? '';
+      if (existingBackupId.isEmpty) {
+        final legacyToken = decoded['backupToken']?.toString().trim() ?? '';
+        if (!RegExp(r'^[A-Za-z0-9]{40,64}$').hasMatch(legacyToken)) {
+          throw FormatException('شناسهٔ ثابت این فایل پشتیبان وجود ندارد و امکان تشخیص بازیابی تکراری آن نیست.');
+        }
+        decoded['backup_id'] = legacyToken;
+      } else if (!RegExp(r'^[A-Za-z0-9]{40,64}$').hasMatch(existingBackupId)) {
+        throw FormatException('شناسهٔ فایل پشتیبان معتبر نیست.');
+      }
       final oldBuilding = decoded['building'];
       final collections = decoded['collections'];
       if (oldBuilding is! Map || collections is! Map) throw FormatException('ساختار فایل پشتیبان ناقص است.');
@@ -12127,10 +12219,14 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       );
       if (response['success'] != true) throw StateError((response['error'] ?? 'بازیابی توسط سرور تأیید نشد.').toString());
       if (!mounted) return;
-      _showMessage('بازیابی ساختمان با موفقیت انجام شد.');
+      _showMessage(response['alreadyRestored'] == true
+          ? 'این فایل قبلاً بازیابی شده است؛ همان ساختمان قبلی نمایش داده شد و ساختمان جدیدی ساخته نشد.'
+          : 'بازیابی ساختمان با موفقیت انجام شد.');
       setState(() {
         _buildingsFuture = _loadBackupBuildings();
       });
+      // فهرست مدیریت صفحه خانه را هم با اطلاعات قطعی سرور تازه‌سازی کن.
+      await widget.onBuildingsRefreshed?.call();
     } catch (e) {
       _showMessage('بازیابی انجام نشد. اطلاعات قبلی دست‌نخورده باقی ماندند. $e', error: true);
     } finally {
@@ -12178,7 +12274,12 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
                 return Card(child: ListTile(
                   leading: const CircleAvatar(child: Icon(Icons.apartment_rounded)),
                   title: Text(building.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: building.address.isEmpty ? null : Text(building.address),
+                  subtitle: Text([
+                    building.createdBy == (pb.authStore.record?.id ?? '')
+                        ? 'تحت مدیریت شما'
+                        : 'عضویت فعال در ساختمان',
+                    if (building.address.isNotEmpty) building.address,
+                  ].join(' • ')),
                   trailing: busy ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.download_outlined),
                   enabled: !busy && !_restoring,
                   onTap: busy || _restoring ? null : () => _exportBuilding(building),
