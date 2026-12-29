@@ -1,4 +1,4 @@
-// UPDATED: manager-unit extra banners removed + resident role reloads membership
+﻿// UPDATED: manager-unit extra banners removed + resident role reloads membership
 // FINAL ACTUAL: manager unit is strongly highlighted + resident summary fields + unlimited fund editing
 import 'dart:async';
 import 'dart:convert';
@@ -12069,7 +12069,7 @@ Future<void> _savePgemBackup(_PgemBackupData backup, {String? shareText}) async 
   if (kIsWeb) {
     // در وب، file_picker پس از آغاز دانلود ممکن است عمداً null برگرداند؛
     // بنابراین null به معنی لغو دانلود نیست و نباید خطا تلقی شود.
-    await FilePicker.platform.saveFile(
+    await FilePicker.saveFile(
       dialogTitle: 'ذخیره فایل پشتیبان PGEM',
       fileName: backup.fileName,
       type: FileType.custom,
@@ -12165,18 +12165,14 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
   Future<void> _restoreBackup() async {
     if (!pb.authStore.isValid || _restoring) return;
     try {
-      final picked = await FilePicker.platform.pickFiles(
+      final picked = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['json'],
-        withData: true,
-      );
-      if (picked == null || picked.files.isEmpty) return;
-      final selected = picked.files.single;
-      final rawBytes = selected.bytes ??
-          (!kIsWeb && selected.path != null
-              ? await File(selected.path!).readAsBytes()
-              : null);
-      if (rawBytes == null || rawBytes.isEmpty) throw StateError('محتوای فایل قابل خواندن نیست.');
+            );
+      if (picked.isEmpty) return;
+      final selected = picked.single;
+      final rawBytes = await selected.readAsBytes();
+      if (rawBytes.isEmpty) throw StateError('محتوای فایل قابل خواندن نیست.');
       final decoded = jsonDecode(utf8.decode(rawBytes));
       if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || decoded['version'] != 3 || decoded['includesSmsTransactions'] != true) {
         throw FormatException('این فایل، پشتیبان کامل PGEM نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
