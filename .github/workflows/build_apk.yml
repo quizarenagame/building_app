@@ -91,6 +91,25 @@ jobs:
       - name: Get dependencies
         run: flutter pub get
 
+
+      # بررسی نسخه واقعی Android SDK و compileSdk
+      - name: Verify Android SDK Configuration
+        run: |
+          echo "===== Flutter version ====="
+          flutter --version
+
+          echo "===== Android SDK platforms ====="
+          sdkmanager --list_installed | grep "platforms;android-" || true
+
+          echo "===== App Gradle compileSdk ====="
+          grep -nE 'compileSdk|targetSdk|minSdk' android/app/build.gradle
+
+          echo "===== Resolved Android lifecycle dependency ====="
+          grep -R -n "flutter_plugin_android_lifecycle" \
+            "$HOME/.pub-cache/hosted/pub.dev/file_picker-"* \
+            2>/dev/null || true
+
+      
       # بررسی کد
       - name: Analyze Flutter Project
         run: flutter analyze --no-pub
