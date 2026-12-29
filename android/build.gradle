@@ -16,6 +16,15 @@ subprojects {
     project.evaluationDependsOn(":app")
 }
 
+// Apply the same compileSdk to Android library modules.
+subprojects {
+    plugins.withId("com.android.library") {
+        extensions.configure(com.android.build.gradle.LibraryExtension) {
+            compileSdk = 36
+        }
+    }
+}
+
 tasks.register("clean", Delete) {
     delete rootProject.buildDir
 }
