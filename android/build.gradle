@@ -16,11 +16,13 @@ subprojects {
     project.evaluationDependsOn(":app")
 }
 
-// Apply the same compileSdk to Android library modules.
+// Force Android library modules to use compileSdk 36.
 subprojects {
-    plugins.withId("com.android.library") {
-        extensions.configure(com.android.build.gradle.LibraryExtension) {
-            compileSdk = 36
+    afterEvaluate { project ->
+        if (project.plugins.hasPlugin("com.android.library")) {
+            project.extensions
+                .getByName("android")
+                .compileSdkVersion(36)
         }
     }
 }
