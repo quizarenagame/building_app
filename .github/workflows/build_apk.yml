@@ -47,6 +47,11 @@ jobs:
           dart --version
           flutter doctor -v
 
+      # نصب نسخه دقیق Android SDK و NDK موردنیاز پروژه
+      - name: Install Android SDK components
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-36" "ndk;28.2.13676358"
       # نصب ابزارهای آیکون
       - name: Install icon tools
         run: |

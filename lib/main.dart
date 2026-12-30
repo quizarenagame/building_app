@@ -1,4 +1,4 @@
-﻿// UPDATED: manager-unit extra banners removed + resident role reloads membership
+// UPDATED: manager-unit extra banners removed + resident role reloads membership
 // FINAL ACTUAL: manager unit is strongly highlighted + resident summary fields + unlimited fund editing
 import 'dart:async';
 import 'dart:convert';
@@ -19,6 +19,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:local_auth/local_auth.dart';
 
 // نقشه پارکینگ ارسالی کاربر؛ به‌صورت داخلی نگهداری می‌شود تا فایل دارایی جداگانه لازم نباشد.
 const String _parkingMapBase64 =
@@ -241,14 +242,341 @@ class BuildingApp extends StatelessWidget {
   }
 }
 
-class _AppEntry extends StatelessWidget {
+class _AppEntry extends StatefulWidget {
   const _AppEntry();
 
   @override
-  Widget build(BuildContext context) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: _initialHome(context),
+  State<_AppEntry> createState() => _AppEntryState();
+}
+
+class _AppEntryState extends State<_AppEntry> with WidgetsBindingObserver {
+  bool _isLocked = false;
+  bool _checking = true;
+  bool _passwordEnabled = true;
+  bool _biometricEnabled = false;
+  String? _userKey;
+  StreamSubscription? _authSubscription;
+
+  String get _backgroundKey => 'app_lock_background_at_${_userKey ?? ''}';
+  String get _enabledKey => 'app_lock_enabled_${_userKey ?? ''}';
+  String get _timeoutKey => 'app_lock_timeout_seconds_${_userKey ?? ''}';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _authSubscription = pb.authStore.onChange.listen((_) {
+      final id = pb.authStore.record?.id;
+      if (pb.authStore.isValid && id != null && id != _userKey) {
+        _checkInitialLock();
+      } else if (!pb.authStore.isValid && mounted) {
+        setState(() {
+          _userKey = null;
+          _isLocked = false;
+          _checking = false;
+        });
+      }
+    });
+    _checkInitialLock();
+  }
+
+  Future<void> _checkInitialLock() async {
+    final userId = pb.authStore.record?.id;
+    if (!pb.authStore.isValid || userId == null) {
+      if (mounted) setState(() => _checking = false);
+      return;
+    }
+
+    if (mounted)
+      setState(() {
+        _checking = true;
+        _isLocked = false;
+      });
+    _userKey = userId;
+    final prefs = await SharedPreferences.getInstance();
+    final enabled = prefs.getBool(_enabledKey) ?? false;
+    if (mounted)
+      setState(() {
+        _passwordEnabled =
+            prefs.getBool('app_lock_password_enabled_$_userKey') ?? true;
+        _biometricEnabled =
+            prefs.getBool('app_lock_biometric_enabled_$_userKey') ?? false;
+      });
+    final timeout = prefs.getInt(_timeoutKey) ?? 60;
+    final backgroundAt = prefs.getInt(_backgroundKey);
+
+    if (enabled && backgroundAt != null) {
+      final elapsed = DateTime.now().millisecondsSinceEpoch - backgroundAt;
+      if (elapsed >= timeout * 1000 && mounted) {
+        setState(() => _isLocked = true);
+      }
+    }
+
+    await prefs.remove(_backgroundKey);
+    if (mounted) setState(() => _checking = false);
+  }
+
+  Future<void> _saveBackgroundTime() async {
+    if (!pb.authStore.isValid || _userKey == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (!(prefs.getBool(_enabledKey) ?? false)) return;
+    if (prefs.getInt(_backgroundKey) != null) return;
+
+    await prefs.setInt(
+      _backgroundKey,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  Future<void> _checkBackgroundTime() async {
+    if (!pb.authStore.isValid || _userKey == null) return;
+    final prefs = await SharedPreferences.getInstance();
+    final enabled = prefs.getBool(_enabledKey) ?? false;
+    if (mounted)
+      setState(() {
+        _passwordEnabled =
+            prefs.getBool('app_lock_password_enabled_$_userKey') ?? true;
+        _biometricEnabled =
+            prefs.getBool('app_lock_biometric_enabled_$_userKey') ?? false;
+      });
+    final timeout = prefs.getInt(_timeoutKey) ?? 60;
+    final backgroundAt = prefs.getInt(_backgroundKey);
+
+    if (enabled && backgroundAt != null) {
+      final elapsed = DateTime.now().millisecondsSinceEpoch - backgroundAt;
+      if (elapsed >= timeout * 1000 && mounted) {
+        setState(() => _isLocked = true);
+      }
+    }
+
+    await prefs.remove(_backgroundKey);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _saveBackgroundTime();
+    } else if (state == AppLifecycleState.resumed) {
+      _checkBackgroundTime();
+    }
+  }
+
+  void _unlock() {
+    if (!mounted) return;
+    setState(() => _isLocked = false);
+    SharedPreferences.getInstance().then(
+      (prefs) => prefs.remove(_backgroundKey),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _authSubscription?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Stack(
+        children: [
+          _initialHome(context),
+          if (_isLocked && pb.authStore.isValid)
+            Positioned.fill(
+              child: _AppLockScreen(
+                  onUnlock: _unlock,
+                  passwordEnabled: _passwordEnabled,
+                  biometricEnabled: _biometricEnabled),
+            ),
+          if (_checking && pb.authStore.isValid)
+            const Positioned.fill(
+              child: ColoredBox(
+                color: Color(0xFFF7F7F7),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AppLockScreen extends StatefulWidget {
+  const _AppLockScreen(
+      {required this.onUnlock,
+      required this.passwordEnabled,
+      required this.biometricEnabled});
+
+  final VoidCallback onUnlock;
+  final bool passwordEnabled;
+  final bool biometricEnabled;
+
+  @override
+  State<_AppLockScreen> createState() => _AppLockScreenState();
+}
+
+class _AppLockScreenState extends State<_AppLockScreen> {
+  final TextEditingController _passwordController = TextEditingController();
+  final LocalAuthentication _localAuth = LocalAuthentication();
+
+  bool _busy = false;
+  String? _error;
+
+  Future<void> _unlockWithPassword() async {
+    if (!widget.passwordEnabled) return;
+    final password = _passwordController.text;
+    if (password.length < 5 || !RegExp(r'^\d+$').hasMatch(password)) {
+      setState(() => _error = 'رمز باید حداقل ۵ رقم و فقط عدد باشد.');
+      return;
+    }
+
+    final record = pb.authStore.record;
+    final username = (record?.data['username'] ?? '').toString();
+
+    if (username.isEmpty || record == null) {
+      setState(() => _error = 'اطلاعات حساب برای بررسی رمز در دسترس نیست.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+
+    final temporaryClient = PocketBase('https://api.pgem.ir');
+    try {
+      final auth = await temporaryClient
+          .collection('users')
+          .authWithPassword(username, password);
+
+      if (auth.record.id == record.id) {
+        widget.onUnlock();
+      } else {
+        setState(() => _error = 'رمز واردشده متعلق به این حساب نیست.');
+      }
+    } catch (_) {
+      setState(() => _error = 'رمز عبور صحیح نیست.');
+    } finally {
+      temporaryClient.authStore.clear();
+      _passwordController.clear();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _unlockWithBiometrics() async {
+    if (!widget.biometricEnabled) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+
+    try {
+      final available = await _localAuth.canCheckBiometrics ||
+          await _localAuth.isDeviceSupported();
+
+      if (!available) {
+        setState(
+            () => _error = 'قابلیت احراز هویت در این دستگاه در دسترس نیست.');
+        return;
+      }
+
+      final authenticated = await _localAuth.authenticate(
+        localizedReason: 'برای باز کردن برنامه PGEM هویت خود را تأیید کنید',
+        biometricOnly: true,
+        persistAcrossBackgrounding: true,
       );
+
+      if (authenticated) widget.onUnlock();
+    } catch (_) {
+      setState(() => _error = 'احراز هویت اثرانگشت انجام نشد.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Theme.of(context).scaffoldBackgroundColor,
+      child: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(28),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.lock_outline, size: 72),
+                  const SizedBox(height: 20),
+                  const Text(
+                    'قفل برنامه PGEM',
+                    style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('برای ادامه قفل برنامه را باز کنید.'),
+                  const SizedBox(height: 28),
+                  if (widget.passwordEnabled)
+                    TextField(
+                      controller: _passwordController,
+                      obscureText: true,
+                      keyboardType: TextInputType.number,
+                      enabled: !_busy,
+                      decoration: const InputDecoration(
+                        labelText: 'رمز عبور حساب',
+                        border: OutlineInputBorder(),
+                      ),
+                      onSubmitted: (_) => _unlockWithPassword(),
+                    ),
+                  if (widget.passwordEnabled) const SizedBox(height: 14),
+                  if (widget.passwordEnabled)
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: _busy ? null : _unlockWithPassword,
+                        child: const Text('باز کردن با رمز عبور'),
+                      ),
+                    ),
+                  if (widget.biometricEnabled) const SizedBox(height: 8),
+                  if (widget.biometricEnabled)
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _busy ? null : _unlockWithBiometrics,
+                        icon: const Icon(Icons.fingerprint),
+                        label: const Text('باز کردن با اثرانگشت'),
+                      ),
+                    ),
+                  if (_busy)
+                    const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: CircularProgressIndicator(),
+                    ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      _error!,
+                      style: const TextStyle(color: Colors.red),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 String _normalizeRole(String? value) =>
@@ -2389,9 +2717,9 @@ class _LoginFlowState extends State<LoginFlow> {
               final password = v?.trim() ?? '';
               // هنگام ویرایش حساب، خالی گذاشتن رمز یعنی رمز فعلی تغییر نکند.
               if (_fromDashboard && password.isEmpty) return null;
-              return password.length >= 4
+              return password.length >= 5
                   ? null
-                  : 'رمز عبور باید حداقل ۴ رقم باشد.';
+                  : 'رمز عبور باید حداقل ۵ رقم باشد.';
             },
           ),
           const SizedBox(height: 16),
@@ -3230,10 +3558,9 @@ Future<_Building?> _restoreCachedBuilding(String cacheKey) async {
     final cachedRecordId = (d['recordId'] ?? '').toString().trim();
     final cachedAddress = (d['address'] ?? '').toString();
     final b = cachedRecordId.isNotEmpty
-        ? AppSharedState.instance.buildingByRecordId(
-            cachedRecordId, name, address: cachedAddress)
-        : AppSharedState.instance.buildingByName(
-            name, address: cachedAddress);
+        ? AppSharedState.instance
+            .buildingByRecordId(cachedRecordId, name, address: cachedAddress)
+        : AppSharedState.instance.buildingByName(name, address: cachedAddress);
     b.recordId = cachedRecordId.isEmpty ? null : cachedRecordId;
     b.createdBy = (d['created_by'] ?? '').toString().isEmpty
         ? null
@@ -4430,8 +4757,7 @@ class _DashboardPageState extends State<DashboardPage> {
         final record = await pb.collection('buildings').getOne(buildingId);
         final name = (record.data['name'] ?? buildingName).toString().trim();
         if (name.isNotEmpty) {
-          building = AppSharedState.instance.buildingByRecordId(
-              record.id, name,
+          building = AppSharedState.instance.buildingByRecordId(record.id, name,
               address: (record.data['address'] ?? '').toString());
           _applyBuildingRecord(building, record);
         }
@@ -4539,10 +4865,10 @@ class _DashboardPageState extends State<DashboardPage> {
           await Future.wait(cacheKeys.map(_restoreCachedBuilding));
       for (final cached in cachedBuildings) {
         if (cached != null && cached.createdBy == userId) {
-          AppSharedState.instance.buildings[
-              cached.recordId?.isNotEmpty == true
+          AppSharedState.instance.buildings[cached.recordId?.isNotEmpty == true
                   ? 'id:${cached.recordId}'
-                  : '${AppSharedState.instance._key(cached.name)}|${AppSharedState.instance._key(cached.address)}'] = cached;
+                  : '${AppSharedState.instance._key(cached.name)}|${AppSharedState.instance._key(cached.address)}'] =
+              cached;
         }
       }
       final cachedManaged = AppSharedState.instance.buildings.values
@@ -4573,8 +4899,8 @@ class _DashboardPageState extends State<DashboardPage> {
         final name = (record.data['name'] ?? '').toString().trim();
         if (name.isEmpty) continue;
         final address = (record.data['address'] ?? '').toString().trim();
-        final building = AppSharedState.instance.buildingByRecordId(
-            record.id, name, address: address);
+        final building = AppSharedState.instance
+            .buildingByRecordId(record.id, name, address: address);
         _applyBuildingRecord(building, record);
         final cached =
             await _restoreCachedBuilding(_buildingCacheKey(building));
@@ -5841,8 +6167,12 @@ class _ManagerHomeState extends State<_ManagerHome> {
           'حساب کاربران، کیف پول پیامکی و تیکت‌های پشتیبانی حذف نخواهند شد.',
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('انصراف')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('ادامه و تهیه پشتیبان')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('انصراف')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('ادامه و تهیه پشتیبان')),
         ],
       ),
     );
@@ -5865,10 +6195,15 @@ class _ManagerHomeState extends State<_ManagerHome> {
         barrierDismissible: false,
         builder: (dialogContext) => AlertDialog(
           title: const Text('تأیید ذخیره پشتیبان'),
-          content: const Text('آیا فایل پشتیبان را در محل امنی مانند حافظه گوشی یا فضای ابری ذخیره کردی؟ تا زمانی که تأیید نکنی، ساختمان حذف نمی‌شود.'),
+          content: const Text(
+              'آیا فایل پشتیبان را در محل امنی مانند حافظه گوشی یا فضای ابری ذخیره کردی؟ تا زمانی که تأیید نکنی، ساختمان حذف نمی‌شود.'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('خیر، فعلاً حذف نکن')),
-            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('بله، ذخیره شد')),
+            TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('خیر، فعلاً حذف نکن')),
+            FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('بله، ذخیره شد')),
           ],
         ),
       );
@@ -5880,7 +6215,8 @@ class _ManagerHomeState extends State<_ManagerHome> {
         body: {'buildingId': recordId, 'backupToken': backup.backupToken},
       );
       if (result['success'] != true) {
-        throw StateError((result['error'] ?? 'سرور حذف ساختمان را تأیید نکرد.').toString());
+        throw StateError(
+            (result['error'] ?? 'سرور حذف ساختمان را تأیید نکرد.').toString());
       }
 
       try {
@@ -5896,7 +6232,8 @@ class _ManagerHomeState extends State<_ManagerHome> {
       _toast('پشتیبان تهیه شد و ساختمان «${building.name}» حذف شد.');
     } catch (e) {
       if (!mounted) return;
-      _toast('عملیات حذف انجام نشد؛ اطلاعات ساختمان حفظ شده‌اند. خطا: $e', error: true);
+      _toast('عملیات حذف انجام نشد؛ اطلاعات ساختمان حفظ شده‌اند. خطا: $e',
+          error: true);
     }
   }
 
@@ -5907,14 +6244,14 @@ class _ManagerHomeState extends State<_ManagerHome> {
     final buildings = AppSharedState.instance.buildings.values
         .where((b) => currentUserId.isNotEmpty && b.createdBy == currentUserId)
         .where((b) {
-          final id = b.recordId?.trim() ?? '';
-          // اگر شناسه سرور وجود دارد فقط همان شناسه هویت ساختمان است؛
-          // نام و آدرس یکسان نباید دو ساختمان مستقل را ادغام کند.
-          final key = id.isNotEmpty
-              ? 'id:$id'
-              : 'local:${b.name.trim().toLowerCase()}|${b.address.trim().toLowerCase()}';
-          return seenBuildingKeys.add(key);
-        }).toList();
+      final id = b.recordId?.trim() ?? '';
+      // اگر شناسه سرور وجود دارد فقط همان شناسه هویت ساختمان است؛
+      // نام و آدرس یکسان نباید دو ساختمان مستقل را ادغام کند.
+      final key = id.isNotEmpty
+          ? 'id:$id'
+          : 'local:${b.name.trim().toLowerCase()}|${b.address.trim().toLowerCase()}';
+      return seenBuildingKeys.add(key);
+    }).toList();
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const Padding(
         padding: EdgeInsets.only(bottom: 8, top: 8),
@@ -6209,7 +6546,9 @@ class _ResidentHomeState extends State<_ResidentHome> {
               }
             } catch (_) {}
           }
-          if (building == null && buildingName.isNotEmpty && buildingId.isEmpty) {
+          if (building == null &&
+              buildingName.isNotEmpty &&
+              buildingId.isEmpty) {
             building = AppSharedState.instance.buildingByName(buildingName,
                 address: (data['address'] ?? '').toString());
             building.recordId =
@@ -6299,10 +6638,13 @@ class _ResidentHomeState extends State<_ResidentHome> {
         body: jsonEncode(<String, dynamic>{}),
       );
       if (response.statusCode != 200) {
-        throw StateError('جست‌وجوی امن ساختمان ناموفق بود (${response.statusCode}).');
+        throw StateError(
+            'جست‌وجوی امن ساختمان ناموفق بود (${response.statusCode}).');
       }
       final decoded = jsonDecode(response.body);
-      if (decoded is! Map || decoded['success'] != true || decoded['items'] is! List) {
+      if (decoded is! Map ||
+          decoded['success'] != true ||
+          decoded['items'] is! List) {
         throw const FormatException('پاسخ جست‌وجوی امن ساختمان معتبر نیست.');
       }
       for (final item in decoded['items'] as List) {
@@ -11520,6 +11862,202 @@ class _ChatAvatarSelectionPage extends StatelessWidget {
   }
 }
 
+class _AppLockSettingsPage extends StatefulWidget {
+  const _AppLockSettingsPage();
+
+  @override
+  State<_AppLockSettingsPage> createState() => _AppLockSettingsPageState();
+}
+
+class _AppLockSettingsPageState extends State<_AppLockSettingsPage> {
+  bool _loading = true;
+  bool _enabled = false;
+  bool _passwordEnabled = true;
+  bool _biometricEnabled = false;
+  int _timeout = 60;
+
+  String get _userId => pb.authStore.record?.id ?? '';
+  String get _enabledKey => 'app_lock_enabled_$_userId';
+  String get _passwordKey => 'app_lock_password_enabled_$_userId';
+  String get _biometricKey => 'app_lock_biometric_enabled_$_userId';
+  String get _timeoutKey => 'app_lock_timeout_seconds_$_userId';
+
+  static const Map<int, String> _timeoutOptions = {
+    10: '۱۰ ثانیه',
+    30: '۳۰ ثانیه',
+    60: '۱ دقیقه',
+    300: '۵ دقیقه',
+    900: '۱۵ دقیقه',
+    1800: '۳۰ دقیقه',
+    3600: '۱ ساعت',
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSettings();
+  }
+
+  Future<void> _loadSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _enabled = prefs.getBool(_enabledKey) ?? false;
+      _passwordEnabled = prefs.getBool(_passwordKey) ?? true;
+      _biometricEnabled = prefs.getBool(_biometricKey) ?? false;
+      _timeout = prefs.getInt(_timeoutKey) ?? 60;
+      _loading = false;
+    });
+  }
+
+  Future<void> _saveSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_enabledKey, _enabled);
+    await prefs.setBool(_passwordKey, _passwordEnabled);
+    await prefs.setBool(_biometricKey, _biometricEnabled);
+    await prefs.setInt(_timeoutKey, _timeout);
+  }
+
+  Future<void> _setEnabled(bool value) async {
+    if (value && !_passwordEnabled && !_biometricEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('ابتدا یک روش بازکردن قفل را فعال کنید.')),
+      );
+      return;
+    }
+    setState(() => _enabled = value);
+    await _saveSettings();
+  }
+
+  Future<void> _setBiometric(bool value) async {
+    if (value) {
+      try {
+        final auth = LocalAuthentication();
+        final supported = await auth.isDeviceSupported();
+        final canCheck = await auth.canCheckBiometrics;
+        if (!supported || !canCheck) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                  'اثر انگشت یا احراز هویت زیستی در این دستگاه در دسترس نیست.'),
+            ),
+          );
+          return;
+        }
+      } catch (_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('بررسی قابلیت اثرانگشت ناموفق بود.')),
+        );
+        return;
+      }
+    }
+
+    if (!value && !_passwordEnabled && _enabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('برای فعال‌ماندن قفل، یک روش بازکردن لازم است.')),
+      );
+      return;
+    }
+    setState(() => _biometricEnabled = value);
+    await _saveSettings();
+  }
+
+  Future<void> _setPassword(bool value) async {
+    if (!value && !_biometricEnabled && _enabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('برای فعال‌ماندن قفل، یک روش بازکردن لازم است.')),
+      );
+      return;
+    }
+    setState(() => _passwordEnabled = value);
+    await _saveSettings();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('تنظیمات قفل برنامه')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Card(
+            child: SwitchListTile(
+              secondary: const Icon(Icons.lock_outline_rounded),
+              title: const Text('فعال‌سازی قفل برنامه'),
+              subtitle: const Text('قفل‌شدن برنامه پس از رفتن به پس‌زمینه'),
+              value: _enabled,
+              onChanged: _setEnabled,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.password_rounded),
+                  title: const Text('بازکردن با رمز عبور حساب'),
+                  subtitle: const Text('رمز عبور حساب کاربری'),
+                  value: _passwordEnabled,
+                  onChanged: _setPassword,
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.fingerprint_rounded),
+                  title: const Text('بازکردن با اثرانگشت'),
+                  subtitle: const Text('در صورت پشتیبانی دستگاه'),
+                  value: _biometricEnabled,
+                  onChanged: _setBiometric,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.timer_outlined),
+              title: const Text('زمان قفل خودکار'),
+              subtitle: DropdownButton<int>(
+                isExpanded: true,
+                value: _timeout,
+                underline: const SizedBox.shrink(),
+                items: _timeoutOptions.entries.map((entry) {
+                  return DropdownMenuItem<int>(
+                    value: entry.key,
+                    child: Text(entry.value),
+                  );
+                }).toList(),
+                onChanged: (value) async {
+                  if (value == null) return;
+                  setState(() => _timeout = value);
+                  await _saveSettings();
+                },
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          const Padding(
+            padding: EdgeInsets.all(8),
+            child: Text(
+              'رمز عبور شما روی دستگاه ذخیره نمی‌شود. برای بازکردن قفل، رمز حساب در سرور بررسی خواهد شد.',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _SettingsPage extends StatefulWidget {
   const _SettingsPage({
     required this.onLogout,
@@ -11819,6 +12357,17 @@ class _SettingsPageState extends State<_SettingsPage> {
                 onTap: widget.onEditAccount,
               ),
               ListTile(
+                leading: const Icon(Icons.lock_outline_rounded),
+                title: const Text('قفل برنامه'),
+                subtitle: const Text('رمز عبور اثرانگشت و زمان قفل خودکار'),
+                trailing: const Icon(Icons.chevron_left_rounded),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const _AppLockSettingsPage(),
+                  ),
+                ),
+              ),
+              ListTile(
                 leading: const Icon(Icons.workspace_premium_outlined),
                 title: const Text('خرید اشتراک برنامه'),
                 trailing: const Icon(Icons.chevron_left_rounded),
@@ -11838,7 +12387,8 @@ class _SettingsPageState extends State<_SettingsPage> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   trailing: const Icon(Icons.chevron_left_rounded),
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                  onTap: () =>
+                      Navigator.of(context).push(MaterialPageRoute<void>(
                     builder: (_) => _BuildingBackupPage(
                       isManager: widget.isManager,
                       onBuildingsRefreshed: widget.onBuildingsRefreshed,
@@ -11886,7 +12436,8 @@ class _SettingsPageState extends State<_SettingsPage> {
 // شروع کلاس بعدی در بالاترین سطح:
 /// خروجی مستقل و قابل بازیابی ساختمان؛ فایل‌های تصویری درون JSON به Base64 ذخیره می‌شوند.
 String _pgemCreateBackupId() {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const alphabet =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   final random = Random.secure();
   return List<String>.generate(
     48,
@@ -11908,8 +12459,10 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
         'data': Map<String, dynamic>.from(record.data),
       };
 
-  Future<List<Map<String, dynamic>>> readCollection(String collection, String filter) async {
-    final records = await pb.collection(collection).getFullList(filter: filter, batch: 200);
+  Future<List<Map<String, dynamic>>> readCollection(
+      String collection, String filter) async {
+    final records =
+        await pb.collection(collection).getFullList(filter: filter, batch: 200);
     return records.map(backupRecord).toList(growable: false);
   }
 
@@ -11935,18 +12488,25 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   };
   final collections = data['collections'] as Map<String, dynamic>;
   const directCollections = <String>[
-    'members', 'units', 'charges', 'water_bills', 'notifications',
-    'building_messages', 'polls',
+    'members',
+    'units',
+    'charges',
+    'water_bills',
+    'notifications',
+    'building_messages',
+    'polls',
   ];
   for (final collection in directCollections) {
-    collections[collection] = await readCollection(collection, 'building = "$buildingId"');
+    collections[collection] =
+        await readCollection(collection, 'building = "$buildingId"');
   }
 
   final charges = await pb.collection('charges').getFullList(
-    filter: 'building = "$buildingId"', batch: 200, fields: 'id');
+      filter: 'building = "$buildingId"', batch: 200, fields: 'id');
   final paymentMap = <String, Map<String, dynamic>>{};
   for (final charge in charges) {
-    for (final payment in await readCollection('payments', 'charge = "${charge.id}"')) {
+    for (final payment
+        in await readCollection('payments', 'charge = "${charge.id}"')) {
       paymentMap[payment['id'].toString()] = payment;
     }
   }
@@ -11956,17 +12516,19 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   for (final member in members) {
     final memberId = member['id']?.toString() ?? '';
     if (memberId.isEmpty) continue;
-    for (final payment in await readCollection('payments', 'member = "$memberId"')) {
+    for (final payment
+        in await readCollection('payments', 'member = "$memberId"')) {
       paymentMap[payment['id'].toString()] = payment;
     }
   }
   collections['payments'] = paymentMap.values.toList(growable: false);
 
   final polls = await pb.collection('polls').getFullList(
-    filter: 'building = "$buildingId"', batch: 200, fields: 'id');
+      filter: 'building = "$buildingId"', batch: 200, fields: 'id');
   final surveyMap = <String, Map<String, dynamic>>{};
   for (final poll in polls) {
-    for (final survey in await readCollection('surveys', 'poll = "${poll.id}"')) {
+    for (final survey
+        in await readCollection('surveys', 'poll = "${poll.id}"')) {
       surveyMap[survey['id'].toString()] = survey;
     }
   }
@@ -11983,8 +12545,11 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
   final backupToken = smsResponse['backupToken']?.toString() ?? '';
   if (smsResponse['success'] != true ||
       smsResponse['buildingId']?.toString() != buildingId ||
-      backupToken.isEmpty || smsRaw is! List || smsResponse['count'] != smsRaw.length) {
-    throw StateError('دریافت کامل تراکنش‌های پیامکی از سرور تأیید نشد؛ پشتیبان ناقص ساخته نمی‌شود.');
+      backupToken.isEmpty ||
+      smsRaw is! List ||
+      smsResponse['count'] != smsRaw.length) {
+    throw StateError(
+        'دریافت کامل تراکنش‌های پیامکی از سرور تأیید نشد؛ پشتیبان ناقص ساخته نمی‌شود.');
   }
   collections['sms_transactions'] = smsRaw
       .map((item) => Map<String, dynamic>.from(item as Map))
@@ -12002,33 +12567,44 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
 
   // دریافت فایل‌های واقعی قبض و رسید؛ اگر حتی یک فایل قابل دریافت نباشد، خروجی ناقص تحویل داده نمی‌شود.
   final attachments = data['files'] as List<Map<String, dynamic>>;
-  Future<void> collectFiles(String collection, String field, List<Map<String, dynamic>> records) async {
+  Future<void> collectFiles(String collection, String field,
+      List<Map<String, dynamic>> records) async {
     for (final item in records) {
       final recordData = item['data'];
       if (recordData is! Map) continue;
       final raw = recordData[field];
-      final names = raw is List ? raw.map((e) => e.toString()).toList() :
-          (raw == null || raw.toString().isEmpty ? <String>[] : <String>[raw.toString()]);
+      final names = raw is List
+          ? raw.map((e) => e.toString()).toList()
+          : (raw == null || raw.toString().isEmpty
+              ? <String>[]
+              : <String>[raw.toString()]);
       for (final filename in names) {
-        final record = await pb.collection(collection).getOne(item['id'].toString());
+        final record =
+            await pb.collection(collection).getOne(item['id'].toString());
         final url = pb.files.getURL(record, filename);
-        final response = await http.get(url, headers: {'Authorization': 'Bearer ${pb.authStore.token}'});
+        final response = await http.get(url,
+            headers: {'Authorization': 'Bearer ${pb.authStore.token}'});
         if (response.statusCode != 200) {
-          throw StateError('دریافت فایل $filename از $collection ناموفق بود (${response.statusCode}).');
+          throw StateError(
+              'دریافت فایل $filename از $collection ناموفق بود (${response.statusCode}).');
         }
         attachments.add({
           'collection': collection,
           'record_id': item['id'],
           'field': field,
           'filename': filename,
-          'mime_type': response.headers['content-type'] ?? 'application/octet-stream',
+          'mime_type':
+              response.headers['content-type'] ?? 'application/octet-stream',
           'base64': base64Encode(response.bodyBytes),
         });
       }
     }
   }
-  await collectFiles('water_bills', 'image', (collections['water_bills'] as List).cast<Map<String, dynamic>>());
-  await collectFiles('payments', 'receipt', (collections['payments'] as List).cast<Map<String, dynamic>>());
+
+  await collectFiles('water_bills', 'image',
+      (collections['water_bills'] as List).cast<Map<String, dynamic>>());
+  await collectFiles('payments', 'receipt',
+      (collections['payments'] as List).cast<Map<String, dynamic>>());
 
   final jsonText = const JsonEncoder.withIndent('  ').convert(data);
   final safeName = building.name
@@ -12065,7 +12641,8 @@ class _PgemBackupData {
 }
 
 /// در وب، فایل مستقیماً از طریق مرورگر دانلود می‌شود؛ در موبایل/دسکتاپ از پنجره اشتراک‌گذاری استفاده می‌شود.
-Future<void> _savePgemBackup(_PgemBackupData backup, {String? shareText}) async {
+Future<void> _savePgemBackup(_PgemBackupData backup,
+    {String? shareText}) async {
   if (kIsWeb) {
     // در وب، file_picker پس از آغاز دانلود ممکن است عمداً null برگرداند؛
     // بنابراین null به معنی لغو دانلود نیست و نباید خطا تلقی شود.
@@ -12092,7 +12669,8 @@ Future<void> _savePgemBackup(_PgemBackupData backup, {String? shareText}) async 
 }
 
 class _BuildingBackupPage extends StatefulWidget {
-  const _BuildingBackupPage({required this.isManager, this.onBuildingsRefreshed});
+  const _BuildingBackupPage(
+      {required this.isManager, this.onBuildingsRefreshed});
   final bool isManager;
   final Future<void> Function()? onBuildingsRefreshed;
 
@@ -12120,10 +12698,10 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       throw StateError('برای دریافت فهرست ساختمان‌ها ابتدا وارد حساب شوید.');
     }
     final managed = await pb.collection('buildings').getFullList(
-      filter: 'created_by = "$userId"',
-      sort: 'name',
-      batch: 200,
-    );
+          filter: 'created_by = "$userId"',
+          sort: 'name',
+          batch: 200,
+        );
     final byId = <String, _Building>{};
     for (final record in managed) {
       final name = (record.data['name'] ?? '').toString().trim();
@@ -12142,8 +12720,13 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
   Future<void> _exportBuilding(_Building building) async {
     final id = building.recordId ?? '';
     final userId = pb.authStore.record?.id ?? '';
-    if (!widget.isManager || id.isEmpty || userId.isEmpty || building.createdBy != userId) {
-      _showMessage('تهیه پشتیبان فقط برای ساختمان‌های تحت مدیریت حساب مدیر مجاز است.', error: true);
+    if (!widget.isManager ||
+        id.isEmpty ||
+        userId.isEmpty ||
+        building.createdBy != userId) {
+      _showMessage(
+          'تهیه پشتیبان فقط برای ساختمان‌های تحت مدیریت حساب مدیر مجاز است.',
+          error: true);
       return;
     }
     setState(() => _busyIds.add(id));
@@ -12154,9 +12737,11 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
         shareText: 'پشتیبان کامل ساختمان ${building.name}',
       );
       if (!mounted) return;
-      _showMessage('فایل پشتیبان کامل آماده شد. آن را در حافظه گوشی یا فضای امن ذخیره کن.');
+      _showMessage(
+          'فایل پشتیبان کامل آماده شد. آن را در حافظه گوشی یا فضای امن ذخیره کن.');
     } catch (e) {
-      _showMessage('ساخت پشتیبان کامل نشد؛ هیچ اطلاعاتی تغییر نکرد. $e', error: true);
+      _showMessage('ساخت پشتیبان کامل نشد؛ هیچ اطلاعاتی تغییر نکرد. $e',
+          error: true);
     } finally {
       if (mounted) setState(() => _busyIds.remove(id));
     }
@@ -12168,14 +12753,18 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       final picked = await FilePicker.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['json'],
-            );
+      );
       if (picked.isEmpty) return;
       final selected = picked.single;
       final rawBytes = await selected.readAsBytes();
       if (rawBytes.isEmpty) throw StateError('محتوای فایل قابل خواندن نیست.');
       final decoded = jsonDecode(utf8.decode(rawBytes));
-      if (decoded is! Map<String, dynamic> || decoded['format'] != 'PGEM_BUILDING_BACKUP' || decoded['version'] != 3 || decoded['includesSmsTransactions'] != true) {
-        throw FormatException('این فایل، پشتیبان کامل PGEM نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
+      if (decoded is! Map<String, dynamic> ||
+          decoded['format'] != 'PGEM_BUILDING_BACKUP' ||
+          decoded['version'] != 3 ||
+          decoded['includesSmsTransactions'] != true) {
+        throw FormatException(
+            'این فایل، پشتیبان کامل PGEM نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
       }
       // فایل‌های نسخه ۳ قدیمی backup_id ندارند؛ توکن ثابت داخل همان فایل
       // برای جلوگیری از بازیابی تکراری آن فایل به‌عنوان شناسه استفاده می‌شود.
@@ -12183,7 +12772,8 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       if (existingBackupId.isEmpty) {
         final legacyToken = decoded['backupToken']?.toString().trim() ?? '';
         if (!RegExp(r'^[A-Za-z0-9]{40,64}$').hasMatch(legacyToken)) {
-          throw FormatException('شناسهٔ ثابت این فایل پشتیبان وجود ندارد و امکان تشخیص بازیابی تکراری آن نیست.');
+          throw FormatException(
+              'شناسهٔ ثابت این فایل پشتیبان وجود ندارد و امکان تشخیص بازیابی تکراری آن نیست.');
         }
         decoded['backup_id'] = legacyToken;
       } else if (!RegExp(r'^[A-Za-z0-9]{40,64}$').hasMatch(existingBackupId)) {
@@ -12191,18 +12781,25 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       }
       final oldBuilding = decoded['building'];
       final collections = decoded['collections'];
-      if (oldBuilding is! Map || collections is! Map) throw FormatException('ساختار فایل پشتیبان ناقص است.');
+      if (oldBuilding is! Map || collections is! Map)
+        throw FormatException('ساختار فایل پشتیبان ناقص است.');
       final oldData = oldBuilding['data'];
-      final buildingName = (oldData is Map ? oldData['name'] : null)?.toString() ?? 'ساختمان';
+      final buildingName =
+          (oldData is Map ? oldData['name'] : null)?.toString() ?? 'ساختمان';
       if (!mounted) return;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text('بازیابی اطلاعات ساختمان'),
-          content: Text('فایل «${selected.name}» مربوط به ساختمان «$buildingName» است. اطلاعات به‌صورت یک ساختمان جدید بازیابی می‌شود و ساختمان‌های فعلی بازنویسی نمی‌شوند. ادامه می‌دهی؟'),
+          content: Text(
+              'فایل «${selected.name}» مربوط به ساختمان «$buildingName» است. اطلاعات به‌صورت یک ساختمان جدید بازیابی می‌شود و ساختمان‌های فعلی بازنویسی نمی‌شوند. ادامه می‌دهی؟'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('انصراف')),
-            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('شروع بازیابی')),
+            TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('انصراف')),
+            FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('شروع بازیابی')),
           ],
         ),
       );
@@ -12213,7 +12810,9 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
         method: 'POST',
         body: {'backup': decoded},
       );
-      if (response['success'] != true) throw StateError((response['error'] ?? 'بازیابی توسط سرور تأیید نشد.').toString());
+      if (response['success'] != true)
+        throw StateError(
+            (response['error'] ?? 'بازیابی توسط سرور تأیید نشد.').toString());
       if (!mounted) return;
       _showMessage(response['alreadyRestored'] == true
           ? 'این فایل قبلاً بازیابی شده است؛ همان ساختمان قبلی نمایش داده شد و ساختمان جدیدی ساخته نشد.'
@@ -12224,7 +12823,8 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       // فهرست مدیریت صفحه خانه را هم با اطلاعات قطعی سرور تازه‌سازی کن.
       await widget.onBuildingsRefreshed?.call();
     } catch (e) {
-      _showMessage('بازیابی انجام نشد. اطلاعات قبلی دست‌نخورده باقی ماندند. $e', error: true);
+      _showMessage('بازیابی انجام نشد. اطلاعات قبلی دست‌نخورده باقی ماندند. $e',
+          error: true);
     } finally {
       if (mounted) setState(() => _restoring = false);
     }
@@ -12247,38 +12847,70 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
       body: FutureBuilder<List<_Building>>(
         future: _buildingsFuture,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator());
-          if (snapshot.hasError) return Center(child: Padding(padding: const EdgeInsets.all(24), child: Text('دریافت فهرست ساختمان‌ها ناموفق بود.\n${snapshot.error}', textAlign: TextAlign.center)));
+          if (snapshot.connectionState == ConnectionState.waiting)
+            return const Center(child: CircularProgressIndicator());
+          if (snapshot.hasError)
+            return Center(
+                child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                        'دریافت فهرست ساختمان‌ها ناموفق بود.\n${snapshot.error}',
+                        textAlign: TextAlign.center)));
           final buildings = snapshot.data ?? const <_Building>[];
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Card(color: colors.secondaryContainer, child: const Padding(padding: EdgeInsets.all(16), child: Text('برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل رکوردهای ساختمان، تراکنش‌های پیامکی همان ساختمان و تصاویر قبض و رسید است. کامل‌بودن تعداد رکوردها هنگام بازیابی کنترل می‌شود. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.', textAlign: TextAlign.right))),
+              Card(
+                  color: colors.secondaryContainer,
+                  child: const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text(
+                          'برای هر ساختمان یک فایل JSON مستقل ساخته می‌شود. فایل شامل رکوردهای ساختمان، تراکنش‌های پیامکی همان ساختمان و تصاویر قبض و رسید است. کامل‌بودن تعداد رکوردها هنگام بازیابی کنترل می‌شود. بازیابی، ساختمان جدید ایجاد می‌کند و اطلاعات ساختمان‌های موجود را جایگزین نمی‌کند.',
+                          textAlign: TextAlign.right))),
               const SizedBox(height: 12),
               FilledButton.icon(
                 onPressed: _restoring ? null : _restoreBackup,
-                icon: _restoring ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.upload_file_rounded),
+                icon: _restoring
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.upload_file_rounded),
                 label: const Text('انتخاب فایل و بازیابی اطلاعات'),
               ),
               const SizedBox(height: 20),
-              const Text('تهیه فایل پشتیبان', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              const Text('تهیه فایل پشتیبان',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
-              if (buildings.isEmpty) const Padding(padding: EdgeInsets.all(16), child: Text('ساختمانی برای پشتیبان‌گیری پیدا نشد.')),
+              if (buildings.isEmpty)
+                const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text('ساختمانی برای پشتیبان‌گیری پیدا نشد.')),
               ...buildings.map((building) {
                 final id = building.recordId ?? '';
                 final busy = _busyIds.contains(id);
-                return Card(child: ListTile(
-                  leading: const CircleAvatar(child: Icon(Icons.apartment_rounded)),
-                  title: Text(building.name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                return Card(
+                    child: ListTile(
+                  leading:
+                      const CircleAvatar(child: Icon(Icons.apartment_rounded)),
+                  title: Text(building.name,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
                   subtitle: Text([
                     building.createdBy == (pb.authStore.record?.id ?? '')
                         ? 'تحت مدیریت شما'
                         : 'عضویت فعال در ساختمان',
                     if (building.address.isNotEmpty) building.address,
                   ].join(' • ')),
-                  trailing: busy ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.download_outlined),
+                  trailing: busy
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.download_outlined),
                   enabled: !busy && !_restoring,
-                  onTap: busy || _restoring ? null : () => _exportBuilding(building),
+                  onTap: busy || _restoring
+                      ? null
+                      : () => _exportBuilding(building),
                 ));
               }),
             ],
@@ -12506,31 +13138,28 @@ class _SmsSettingsPageState extends State<_SmsSettingsPage>
         throw Exception(data['error'] ?? 'ایجاد درخواست پرداخت ناموفق بود.');
       }
 
+      final paymentUrl = data['payment_url'];
 
-final paymentUrl = data['payment_url'];
+      if (paymentUrl is! String) {
+        throw Exception('لینک پرداخت معتبر نیست.');
+      }
 
-if (paymentUrl is! String) {
-  throw Exception('لینک پرداخت معتبر نیست.');
-}
+      final paymentUri = Uri.tryParse(paymentUrl);
+      final authority = paymentUri?.queryParameters['authority'];
 
-final paymentUri = Uri.tryParse(paymentUrl);
-final authority = paymentUri?.queryParameters['authority'];
+      final isValidPaymentUrl = paymentUri != null &&
+          paymentUri.scheme == 'https' &&
+          paymentUri.host == 'pgem.ir' &&
+          !paymentUri.hasPort &&
+          paymentUri.userInfo.isEmpty &&
+          paymentUri.path == '/sms-wallet-payment' &&
+          paymentUri.fragment.isEmpty &&
+          authority != null &&
+          RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(authority);
 
-final isValidPaymentUrl =
-    paymentUri != null &&
-    paymentUri.scheme == 'https' &&
-    paymentUri.host == 'pgem.ir' &&
-    !paymentUri.hasPort &&
-    paymentUri.userInfo.isEmpty &&
-    paymentUri.path == '/sms-wallet-payment' &&
-    paymentUri.fragment.isEmpty &&
-    authority != null &&
-    RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(authority);
-
-if (!isValidPaymentUrl) {
-  throw Exception('لینک پرداخت معتبر نیست.');
-}
-
+      if (!isValidPaymentUrl) {
+        throw Exception('لینک پرداخت معتبر نیست.');
+      }
 
       // Set this before opening the external browser so a fast return is not missed.
       _waitingForPayment = true;
