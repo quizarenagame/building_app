@@ -405,10 +405,11 @@ class _AppEntryState extends State<_AppEntry> with WidgetsBindingObserver {
 }
 
 class _AppLockScreen extends StatefulWidget {
-  const _AppLockScreen(
-      {required this.onUnlock,
-      required this.passwordEnabled,
-      required this.biometricEnabled});
+  const _AppLockScreen({
+    required this.onUnlock,
+    required this.passwordEnabled,
+    required this.biometricEnabled,
+  });
 
   final VoidCallback onUnlock;
   final bool passwordEnabled;
@@ -420,14 +421,22 @@ class _AppLockScreen extends StatefulWidget {
 
 class _AppLockScreenState extends State<_AppLockScreen> {
   final TextEditingController _passwordController = TextEditingController();
+  final TextEditingController _recoveryCodeController =
+      TextEditingController();
+  final TextEditingController _newPasswordController =
+      TextEditingController();
   final LocalAuthentication _localAuth = LocalAuthentication();
 
   bool _busy = false;
+  bool _recoveryMode = false;
+  bool _recoveryCodeSent = false;
   String? _error;
+  String? _message;
 
   Future<void> _unlockWithPassword() async {
     if (!widget.passwordEnabled) return;
-    final password = _passwordController.text;
+    final password = _latinDigits(_passwordController.text.trim());
+
     if (password.length < 5 || !RegExp(r'^\d+$').hasMatch(password)) {
       setState(() => _error = 'رمز باید حداقل ۵ رقم و فقط عدد باشد.');
       return;
@@ -458,7 +467,7 @@ class _AppLockScreenState extends State<_AppLockScreen> {
         setState(() => _error = 'رمز واردشده متعلق به این حساب نیست.');
       }
     } catch (_) {
-      setState(() => _error = 'رمز عبور صحیح نیست.');
+      if (mounted) setState(() => _error = 'رمز عبور صحیح نیست.');
     } finally {
       temporaryClient.authStore.clear();
       _passwordController.clear();
@@ -466,8 +475,93 @@ class _AppLockScreenState extends State<_AppLockScreen> {
     }
   }
 
+  Future<void> _sendRecoveryCode() async {
+    if (_busy) return;
+
+    if (!pb.authStore.isValid || pb.authStore.record == null) {
+      setState(() => _error = 'نشست حساب معتبر نیست؛ امکان بازیابی وجود ندارد.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+      _message = null;
+    });
+
+    try {
+      await pb.send<Map<String, dynamic>>(
+        '/api/password-recovery/send',
+        method: 'POST',
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _recoveryCodeSent = true;
+        _message = 'کد بازیابی به شماره همراه ثبت‌شده حساب ارسال شد.';
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error =
+            'ارسال کد انجام نشد. اتصال اینترنت یا محدودیت ارسال را بررسی کنید.');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _verifyRecoveryCode() async {
+    if (_busy) return;
+
+    final code = _latinDigits(_recoveryCodeController.text.trim());
+    final newPassword = _latinDigits(_newPasswordController.text.trim());
+
+    if (!RegExp(r'^\d{5,}$').hasMatch(code)) {
+      setState(() => _error = 'کد تأیید باید حداقل ۵ رقم و فقط عدد باشد.');
+      return;
+    }
+
+    if (!RegExp(r'^\d{5,}$').hasMatch(newPassword)) {
+      setState(() => _error = 'رمز جدید باید حداقل ۵ رقم و فقط عدد باشد.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+      _message = null;
+    });
+
+    try {
+      await pb.send<Map<String, dynamic>>(
+        '/api/password-recovery/verify',
+        method: 'POST',
+        body: {
+          'code': code,
+          'newPassword': newPassword,
+        },
+      );
+
+      if (!mounted) return;
+
+      _passwordController.clear();
+      _recoveryCodeController.clear();
+      _newPasswordController.clear();
+
+      widget.onUnlock();
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error =
+            'تأیید کد یا تغییر رمز انجام نشد. کد را بررسی کنید یا دوباره درخواست دهید.');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _unlockWithBiometrics() async {
     if (!widget.biometricEnabled) return;
+
     setState(() {
       _busy = true;
       _error = null;
@@ -491,7 +585,9 @@ class _AppLockScreenState extends State<_AppLockScreen> {
 
       if (authenticated) widget.onUnlock();
     } catch (_) {
-      setState(() => _error = 'احراز هویت اثرانگشت انجام نشد.');
+      if (mounted) {
+        setState(() => _error = 'احراز هویت اثرانگشت انجام نشد.');
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -500,6 +596,8 @@ class _AppLockScreenState extends State<_AppLockScreen> {
   @override
   void dispose() {
     _passwordController.dispose();
+    _recoveryCodeController.dispose();
+    _newPasswordController.dispose();
     super.dispose();
   }
 
@@ -523,9 +621,14 @@ class _AppLockScreenState extends State<_AppLockScreen> {
                     style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(height: 12),
-                  const Text('برای ادامه قفل برنامه را باز کنید.'),
+                  Text(
+                    _recoveryMode
+                        ? 'بازیابی رمز عبور حساب'
+                        : 'برای ادامه قفل برنامه را باز کنید.',
+                  ),
                   const SizedBox(height: 28),
-                  if (widget.passwordEnabled)
+
+                  if (!_recoveryMode && widget.passwordEnabled) ...[
                     TextField(
                       controller: _passwordController,
                       obscureText: true,
@@ -537,8 +640,7 @@ class _AppLockScreenState extends State<_AppLockScreen> {
                       ),
                       onSubmitted: (_) => _unlockWithPassword(),
                     ),
-                  if (widget.passwordEnabled) const SizedBox(height: 14),
-                  if (widget.passwordEnabled)
+                    const SizedBox(height: 14),
                     SizedBox(
                       width: double.infinity,
                       child: ElevatedButton(
@@ -546,8 +648,86 @@ class _AppLockScreenState extends State<_AppLockScreen> {
                         child: const Text('باز کردن با رمز عبور'),
                       ),
                     ),
-                  if (widget.biometricEnabled) const SizedBox(height: 8),
-                  if (widget.biometricEnabled)
+                    TextButton(
+                      onPressed: _busy
+                          ? null
+                          : () {
+                              setState(() {
+                                _recoveryMode = true;
+                                _error = null;
+                                _message = null;
+                              });
+                            },
+                      child: const Text('فراموشی رمز عبور'),
+                    ),
+                  ],
+
+                  if (_recoveryMode) ...[
+                    const Text(
+                      'کد بازیابی فقط به شماره ثبت‌شده همین حساب ارسال می‌شود.',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _busy ? null : _sendRecoveryCode,
+                        icon: const Icon(Icons.sms_outlined),
+                        label: Text(_recoveryCodeSent
+                            ? 'ارسال دوباره کد بازیابی'
+                            : 'ارسال کد بازیابی'),
+                      ),
+                    ),
+                    if (_recoveryCodeSent) ...[
+                      const SizedBox(height: 18),
+                      TextField(
+                        controller: _recoveryCodeController,
+                        keyboardType: TextInputType.number,
+                        enabled: !_busy,
+                        decoration: const InputDecoration(
+                          labelText: 'کد پیامکی',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: _newPasswordController,
+                        obscureText: true,
+                        keyboardType: TextInputType.number,
+                        enabled: !_busy,
+                        decoration: const InputDecoration(
+                          labelText: 'رمز عبور جدید (حداقل ۵ رقم)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton(
+                          onPressed: _busy ? null : _verifyRecoveryCode,
+                          child: const Text('تأیید کد و ثبت رمز جدید'),
+                        ),
+                      ),
+                    ],
+                    TextButton(
+                      onPressed: _busy
+                          ? null
+                          : () {
+                              setState(() {
+                                _recoveryMode = false;
+                                _recoveryCodeSent = false;
+                                _error = null;
+                                _message = null;
+                                _recoveryCodeController.clear();
+                                _newPasswordController.clear();
+                              });
+                            },
+                      child: const Text('بازگشت به ورود با رمز'),
+                    ),
+                  ],
+
+                  if (!_recoveryMode && widget.biometricEnabled) ...[
+                    const SizedBox(height: 8),
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
@@ -556,11 +736,23 @@ class _AppLockScreenState extends State<_AppLockScreen> {
                         label: const Text('باز کردن با اثرانگشت'),
                       ),
                     ),
+                  ],
+
                   if (_busy)
                     const Padding(
                       padding: EdgeInsets.all(12),
                       child: CircularProgressIndicator(),
                     ),
+
+                  if (_message != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      _message!,
+                      style: const TextStyle(color: Colors.green),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+
                   if (_error != null) ...[
                     const SizedBox(height: 12),
                     Text(
