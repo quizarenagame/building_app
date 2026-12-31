@@ -50,8 +50,19 @@ jobs:
       # نصب نسخه دقیق Android SDK و NDK موردنیاز پروژه
       - name: Install Android SDK components
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-36" "ndk;28.2.13676358"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "Android SDK path not found"
+            exit 1
+          fi
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platforms;android-36" "ndk;28.2.13676358"
       # نصب ابزارهای آیکون
       - name: Install icon tools
         run: |
@@ -104,7 +115,7 @@ jobs:
           flutter --version
 
           echo "===== Android SDK platforms ====="
-          sdkmanager --list_installed | grep "platforms;android-" || true
+          "$SDKMANAGER" --list_installed | grep "platforms;android-" || true
 
           echo "===== App Gradle compileSdk ====="
           grep -nE 'compileSdk|targetSdk|minSdk' android/app/build.gradle
