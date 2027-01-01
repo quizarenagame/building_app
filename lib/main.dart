@@ -578,7 +578,7 @@ class _AppLockScreenState extends State<_AppLockScreen> {
       }
 
       final authenticated = await _localAuth.authenticate(
-        localizedReason: 'برای باز کردن برنامه PGEM هویت خود را تأیید کنید',
+        localizedReason: 'برای باز کردن برنامه ساختمان ما هویت خود را تأیید کنید',
         biometricOnly: true,
         persistAcrossBackgrounding: true,
       );
@@ -617,7 +617,7 @@ class _AppLockScreenState extends State<_AppLockScreen> {
                   const Icon(Icons.lock_outline, size: 72),
                   const SizedBox(height: 20),
                   const Text(
-                    'قفل برنامه PGEM',
+                    'قفل برنامه ساختمان ما',
                     style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(height: 12),
@@ -5214,21 +5214,28 @@ class _DashboardPageState extends State<DashboardPage> {
     () async {
       try {
         final response = await pb.send<Map<String, dynamic>>(
-          '/api/change-role',
+          '/api/complete-account',
           method: 'POST',
           body: {'role': newRole},
         );
-        if (response['success'] != true || response['record'] is! Map) {
+
+        final newToken = response['token'];
+        final rawRecord = response['record'];
+
+        if (response['success'] != true ||
+            newToken is! String ||
+            newToken.isEmpty ||
+            rawRecord is! Map) {
           throw Exception(
             (response['error'] ?? 'به‌روزرسانی نقش انجام نشد.').toString(),
           );
         }
-        pb.authStore.save(
-          token,
-          RecordModel.fromJson(
-            Map<String, dynamic>.from(response['record'] as Map),
-          ),
+
+        final updatedRecord = RecordModel.fromJson(
+          Map<String, dynamic>.from(rawRecord),
         );
+
+        pb.authStore.save(newToken, updatedRecord);
       } catch (err) {
         pb.authStore.save(token,
             RecordModel.fromJson({...record.toJson(), 'role': previousRole}));
@@ -12784,7 +12791,7 @@ Future<_PgemBackupData> _createPgemBuildingBackup(_Building building) async {
       .replaceAll(':', '-')
       .split('.')
       .first;
-  final fileName = 'PGEM_${safeName}_$stamp.json';
+  final fileName = 'ساختمان_ما_${safeName}_$stamp.json';
   final bytes = Uint8List.fromList(utf8.encode(jsonText));
   if (bytes.isEmpty) throw StateError('فایل پشتیبان خالی است.');
   return _PgemBackupData(
@@ -12815,7 +12822,7 @@ Future<void> _savePgemBackup(_PgemBackupData backup,
     // در وب، file_picker پس از آغاز دانلود ممکن است عمداً null برگرداند؛
     // بنابراین null به معنی لغو دانلود نیست و نباید خطا تلقی شود.
     await FilePicker.saveFile(
-      dialogTitle: 'ذخیره فایل پشتیبان PGEM',
+      dialogTitle: 'ذخیره فایل پشتیبان ساختمان ما',
       fileName: backup.fileName,
       type: FileType.custom,
       allowedExtensions: ['json'],
@@ -12832,7 +12839,7 @@ Future<void> _savePgemBackup(_PgemBackupData backup,
   }
   await Share.shareXFiles(
     [XFile(file.path, mimeType: 'application/json', name: backup.fileName)],
-    text: shareText ?? 'فایل پشتیبان PGEM',
+    text: shareText ?? 'فایل پشتیبان ساختمان ما',
   );
 }
 
@@ -12932,7 +12939,7 @@ class _BuildingBackupPageState extends State<_BuildingBackupPage> {
           decoded['version'] != 3 ||
           decoded['includesSmsTransactions'] != true) {
         throw FormatException(
-            'این فایل، پشتیبان کامل PGEM نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
+            'این فایل پشتیبان کامل ساختمان ما نسخه ۳ نیست یا تراکنش‌های پیامکی را ندارد.');
       }
       // فایل‌های نسخه ۳ قدیمی backup_id ندارند؛ توکن ثابت داخل همان فایل
       // برای جلوگیری از بازیابی تکراری آن فایل به‌عنوان شناسه استفاده می‌شود.
@@ -16486,7 +16493,7 @@ class _FeaturePageState extends State<_FeaturePage> {
             details.contains('ClientException') ||
             details.contains('SocketException')) {
           _message(
-              'ارتباط با سرور برقرار نشد و قبض ثبت نشد. آدرس https://api.pgem.ir را بررسی کنید؛ سرور PocketBase باید در دسترس باشد و درخواست از دامنه برنامه را بپذیرد. اینترنت، وضعیت سرور و تنظیمات CORS/Proxy را بررسی کنید. جزئیات: $details');
+              'ارتباط با سرور برقرار نشد و قبض ثبت نشد. لطفا اتصال اینترنت و دسترسی به سرور را بررسی کنید و دوباره تلاش کنید. جزئیات: $details');
         } else {
           _message(
               'ثبت قبض در PocketBase ناموفق بود. نام Collection و فیلدهای water_bills و مجوزهای API Rules را بررسی کنید. جزئیات: $details');

@@ -280,11 +280,14 @@ jobs:
             find build/app -type f -name AndroidManifest.xml || true
           fi
 
+      # تغییر نام فایل خروجی
+      - name: Rename APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/ساختمان ما.apk"
       # آپلود APK
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Building-App-Release-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: ساختمان-ما-APK
+          path: build/app/outputs/flutter-apk/ساختمان ما.apk
           if-no-files-found: error
           retention-days: 14
