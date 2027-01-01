@@ -2388,68 +2388,44 @@ class _LoginFlowState extends State<LoginFlow> {
     };
 
     try {
-      // مرحله اول: ذخیره اطلاعات پروفایل حساب احراز هویت‌شده
-      final profileResponse = await pb.send<Map<String, dynamic>>(
-        '/api/update-profile',
+      // ثبت یکپارچه اطلاعات حساب
+      final completeResponse = await pb.send<Map<String, dynamic>>(
+        '/api/complete-account',
         method: 'POST',
-        body: accountUpdates,
+        body: {
+          ...accountUpdates,
+          'role': role,
+        },
       );
 
-      if (profileResponse['success'] != true) {
+      if (completeResponse['success'] != true) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              profileResponse['error']?.toString() ??
-                  'خطا در ذخیره اطلاعات پروفایل',
+              completeResponse['error']?.toString() ??
+                  'خطا در ذخیره اطلاعات حساب',
             ),
           ),
         );
         return;
       }
 
-      // مرحله دوم: ثبت نقش از مسیر مستقل و احراز هویت‌شده
-      final roleResponse = await pb.send<Map<String, dynamic>>(
-        '/api/change-role',
-        method: 'POST',
-        body: {'role': role},
-      );
-
-      if (roleResponse['success'] != true) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              roleResponse['error']?.toString() ??
-                  'اطلاعات پروفایل ذخیره شد، اما ثبت نقش انجام نشد.',
-            ),
-          ),
-        );
-        return;
+      final newToken = completeResponse['token'];
+      final rawRecord = completeResponse['record'];
+      if (newToken is! String || newToken.isEmpty || rawRecord is! Map) {
+        throw Exception('پاسخ احراز هویت جدید از سرور کامل نیست.');
       }
+
+      final updatedRecord = RecordModel.fromJson(
+        Map<String, dynamic>.from(rawRecord),
+      );
+      pb.authStore.save(newToken, updatedRecord);
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('pref_prov_$phone', province);
       await prefs.setString('pref_city_$phone', city);
-      // پاک‌سازی رمزهای ذخیره‌شده توسط نسخه‌های قدیمی برنامه
       await prefs.remove('pref_password_$phone');
-
-      // سرور مرجع اصلی اطلاعات حساب است؛ رکورد تازه را در نشست محلی ذخیره می‌کنیم.
-      final currentToken = pb.authStore.token;
-      final currentRecord = pb.authStore.record;
-      if (currentToken.isNotEmpty && currentRecord != null) {
-        final returnedRecord =
-            roleResponse['record'] ?? profileResponse['record'];
-        final updatedRecord = returnedRecord is Map
-            ? RecordModel.fromJson(Map<String, dynamic>.from(returnedRecord))
-            : currentRecord;
-
-        final safeAccountUpdates = Map<String, dynamic>.from(accountUpdates)
-          ..remove('password');
-        updatedRecord.data.addAll(safeAccountUpdates);
-        updatedRecord.data['role'] = role;
-        pb.authStore.save(currentToken, updatedRecord);
-      }
 
       if (!mounted) return;
       if (_fromDashboard) {
